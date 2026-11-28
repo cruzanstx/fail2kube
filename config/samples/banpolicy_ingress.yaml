@@ -1,0 +1,29 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: web-ingress-jail
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: web-api
+  detection:
+    # Built-in preset for HTTP 401 unauthorized bursts, or supply custom pattern / ipField.
+    preset: http-401
+    # Strip 1 trusted proxy hop when extracting real client IPs from X-Forwarded-For.
+    trustedProxyHops: 1
+  threshold:
+    maxRetry: 10
+    findTime: 2m
+    banDuration: 30m
+  enforcement:
+    # Enforces bans at L7 using the built-in networking.k8s.io/v1 Ingress resource
+    # (no third-party CRDs required).
+    mode: IngressPolicy
+    targetRef:
+      kind: Ingress
+      name: web-api-ingress
+    ingressDenylistAnnotation: nginx.ingress.kubernetes.io/denylist-source-range
+  allowlist:
+    - 10.0.0.0/8
+  maxActiveBans: 100

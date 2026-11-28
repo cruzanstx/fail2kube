@@ -1,0 +1,26 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: demo-auth-policy
+  namespace: fail2kube-demo
+spec:
+  selector:
+    matchLabels:
+      app: demo-auth
+  detection:
+    containerName: server
+    # Go regex with named capture group (?P<ip>...) — equivalent to Fail2Ban failregex.
+    # You can also specify `patterns: [...]`, `ignorePatterns: [...]`, or a built-in `preset`.
+    pattern: 'failed login from (?P<ip>\S+)'
+  threshold:
+    # Equivalent to Fail2Ban maxretry, findtime, and bantime.
+    maxRetry: 3
+    findTime: 30s
+    banDuration: 45s
+  enforcement:
+    # Uses built-in networking.k8s.io/v1 NetworkPolicy with ipBlock.except.
+    mode: NetworkPolicy
+  # Equivalent to Fail2Ban ignoreip (IPs/CIDRs that are never banned).
+  # allowlist:
+  #   - 127.0.0.1/32
+  maxActiveBans: 50

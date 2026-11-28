@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Install controller-gen and setup-envtest
+        run: |
+          go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.17.2
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+
+      - name: Verify formatting and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
+      - name: Verify generated manifests and deepcopy are up to date
+        run: |
+          make manifests generate
+          git diff --exit-code
+
+      - name: Run unit and envtest integration tests
+        run: |
+          KUBEBUILDER_ASSETS="$(setup-envtest use -p path)" go test -race -count=1 -v ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build container image
+        run: docker build -t fail2kube:ci .

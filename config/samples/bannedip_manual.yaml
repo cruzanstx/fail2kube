@@ -1,0 +1,15 @@
+# Manual permanent IP ban — Kubernetes equivalent of:
+#   fail2ban-client set demo-auth-policy banip 203.0.113.42
+#
+# Omit `spec.expiresAt` for a permanent ban (bantime = -1).
+# Delete this object (`kubectl delete -f ...`) to unban immediately.
+apiVersion: fail2kube.io/v1alpha1
+kind: BannedIP
+metadata:
+  name: manual-ban-203-0-113-42
+  namespace: fail2kube-demo
+spec:
+  ip: 203.0.113.42
+  policyName: demo-auth-policy
+  source: manual
+  reason: "Manual block for abusive scanner"

@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fail2kube-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-auth
+  namespace: fail2kube-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-auth
+  template:
+    metadata:
+      labels:
+        app: demo-auth
+    spec:
+      containers:
+        - name: server
+          image: python:3.12-alpine
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              from http.server import BaseHTTPRequestHandler, HTTPServer
+              class H(BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      ip = self.headers.get("X-Forwarded-For") or self.client_address[0]
+                      if self.path == "/login":
+                          print(f"failed login from {ip}", flush=True)
+                          self.send_response(401)
+                          self.end_headers()
+                          self.wfile.write(b"unauthorized\n")
+                      elif self.path == "/ignored-login":
+                          print(f"failed login from {ip} [healthcheck]", flush=True)
+                          self.send_response(401)
+                          self.end_headers()
+                          self.wfile.write(b"ignored unauthorized\n")
+                      elif self.path in ("/health", "/ok"):
+                          self.send_response(200)
+                          self.end_headers()
+                          self.wfile.write(b"ok\n")
+                      else:
+                          self.send_response(200)
+                          self.end_headers()
+                          self.wfile.write(b"ok\n")
+                  def log_message(self, *args):
+                      pass
+              HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-auth
+  namespace: fail2kube-demo
+spec:
+  selector:
+    app: demo-auth
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: attacker
+  namespace: fail2kube-demo
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.11.1
+      command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bystander
+  namespace: fail2kube-demo
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.11.1
+      command: ["sleep", "3600"]

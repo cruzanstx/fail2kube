@@ -1,0 +1,28 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: sshd-jail
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: bastion-sshd
+  detection:
+    # Built-in Fail2Ban filter preset (includes standard OpenSSH auth failure regexes).
+    # Available presets: sshd, nginx-http-auth, http-401, http-404-scan, postgres-auth
+    preset: sshd
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+    increment:
+      enabled: true
+      multiplier: 2
+      maxBanDuration: 24h
+      recidiveWindow: 24h
+  enforcement:
+    mode: NetworkPolicy
+  allowlist:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  maxActiveBans: 200

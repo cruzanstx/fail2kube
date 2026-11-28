@@ -1,0 +1,37 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: demo-auth-recidive
+  namespace: fail2kube-demo
+spec:
+  selector:
+    matchLabels:
+      app: demo-auth
+  detection:
+    containerName: server
+    # Multiple failregex patterns (any match counts as a failed attempt)
+    patterns:
+      - 'failed login from (?P<ip>\S+)'
+      - 'invalid token from (?P<ip>\S+)'
+    # Fail2Ban ignoreregex — lines matching any pattern here are ignored
+    ignorePatterns:
+      - '\[healthcheck\]'
+      - 'user=monitoring-probe'
+  threshold:
+    maxRetry: 3
+    findTime: 30s
+    banDuration: 30s
+    # Fail2Ban bantime.increment / recidive escalation for repeat offenders:
+    # 1st offense: 30s, 2nd offense: 60s, 3rd offense: 120s, capped at 10m
+    increment:
+      enabled: true
+      multiplier: 2
+      maxBanDuration: 10m
+      recidiveWindow: 1h
+  enforcement:
+    mode: NetworkPolicy
+  # Fail2Ban ignoreip — IPs or CIDRs that will never be banned
+  allowlist:
+    - 127.0.0.1/32
+    - 10.96.0.0/12
+  maxActiveBans: 100
