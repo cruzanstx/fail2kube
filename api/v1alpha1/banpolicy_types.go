@@ -5,17 +5,21 @@ import (
 )
 
 // EnforcementMode defines how active bans are enforced.
-// +kubebuilder:validation:Enum=DryRun;NetworkPolicy;IngressPolicy;GatewayPolicy
+// +kubebuilder:validation:Enum=DryRun;NetworkPolicy;IngressPolicy;GatewayPolicy;AdminNetworkPolicy
 type EnforcementMode string
 
 const (
-	EnforcementDryRun        EnforcementMode = "DryRun"
-	EnforcementNetworkPolicy EnforcementMode = "NetworkPolicy"
-	EnforcementIngressPolicy EnforcementMode = "IngressPolicy"
-	EnforcementGatewayPolicy EnforcementMode = "GatewayPolicy"
+	EnforcementDryRun             EnforcementMode = "DryRun"
+	EnforcementNetworkPolicy      EnforcementMode = "NetworkPolicy"
+	EnforcementIngressPolicy      EnforcementMode = "IngressPolicy"
+	EnforcementGatewayPolicy      EnforcementMode = "GatewayPolicy"
+	EnforcementAdminNetworkPolicy EnforcementMode = "AdminNetworkPolicy"
 
 	// DefaultIngressDenylistAnnotation is the default Ingress annotation updated by IngressEnforcer.
 	DefaultIngressDenylistAnnotation = "nginx.ingress.kubernetes.io/denylist-source-range"
+
+	// DefaultAdminNetworkPolicyPriority is the default priority (0..1000) for managed AdminNetworkPolicy resources.
+	DefaultAdminNetworkPolicyPriority int32 = 50
 )
 
 // DetectionSpec configures how pod logs are parsed to detect offending client IPs.
@@ -131,6 +135,14 @@ type EnforcementSpec struct {
 	// +kubebuilder:default="nginx.ingress.kubernetes.io/denylist-source-range"
 	// +optional
 	IngressDenylistAnnotation string `json:"ingressDenylistAnnotation,omitempty"`
+
+	// AdminNetworkPolicyPriority sets the evaluation priority (0..1000, lower runs first)
+	// on the managed policy.networking.k8s.io/v1alpha1 AdminNetworkPolicy when Mode is AdminNetworkPolicy.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000
+	// +kubebuilder:default=50
+	// +optional
+	AdminNetworkPolicyPriority *int32 `json:"adminNetworkPolicyPriority,omitempty"`
 }
 
 // ObjectRef identifies a Kubernetes object in the same or another namespace.
@@ -143,7 +155,7 @@ type ObjectRef struct {
 
 // BanPolicySpec defines a Fail2Ban jail in Kubernetes.
 // +kubebuilder:validation:XValidation:rule="duration(self.threshold.banDuration) >= duration(self.threshold.findTime)",message="banDuration must be greater than or equal to findTime"
-// +kubebuilder:validation:XValidation:rule="self.enforcement.mode in ['DryRun', 'NetworkPolicy'] || has(self.enforcement.targetRef)",message="enforcement.targetRef is required for L7 enforcement modes"
+// +kubebuilder:validation:XValidation:rule="self.enforcement.mode in ['DryRun', 'NetworkPolicy', 'AdminNetworkPolicy'] || has(self.enforcement.targetRef)",message="enforcement.targetRef is required for L7 enforcement modes"
 type BanPolicySpec struct {
 	// Selector matches the pods whose logs will be watched.
 	Selector metav1.LabelSelector `json:"selector"`

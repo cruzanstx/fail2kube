@@ -77,6 +77,12 @@ func main() {
 		v1alpha1.EnforcementIngressPolicy: &enforcer.IngressEnforcer{
 			Client: mgr.GetClient(),
 		},
+		v1alpha1.EnforcementGatewayPolicy: &enforcer.GatewayEnforcer{
+			Client: mgr.GetClient(),
+		},
+		v1alpha1.EnforcementAdminNetworkPolicy: &enforcer.AdminNetworkPolicyEnforcer{
+			Client: mgr.GetClient(),
+		},
 	}
 
 	// Register BannedIPReconciler FIRST so the .spec.policyName cache field index

@@ -41,7 +41,10 @@ func TestMain(m *testing.M) {
 	utilruntime.Must(v1alpha1.AddToScheme(testScheme))
 
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join("testdata", "crds"),
+		},
 		ErrorIfCRDPathMissing: true,
 	}
 
@@ -80,6 +83,12 @@ func TestMain(m *testing.M) {
 			Scheme: mgr.GetScheme(),
 		},
 		v1alpha1.EnforcementIngressPolicy: &enforcer.IngressEnforcer{
+			Client: mgr.GetClient(),
+		},
+		v1alpha1.EnforcementGatewayPolicy: &enforcer.GatewayEnforcer{
+			Client: mgr.GetClient(),
+		},
+		v1alpha1.EnforcementAdminNetworkPolicy: &enforcer.AdminNetworkPolicyEnforcer{
 			Client: mgr.GetClient(),
 		},
 	}

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -62,6 +63,9 @@ type BanPolicyReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=gateway.envoyproxy.io,resources=securitypolicies,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies;ciliumclusterwidenetworkpolicies,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=policy.networking.k8s.io,resources=adminnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 
 func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -78,6 +82,29 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if !policy.DeletionTimestamp.IsZero() {
 		r.stopSession(req.NamespacedName)
+
+		// Drain all BannedIPs owned by this policy before running enforcer cleanup so
+		// an in-flight BannedIPReconciler cannot re-create cluster-scoped or external
+		// enforcement resources after cleanup finishes.
+		var remainingBans v1alpha1.BannedIPList
+		if err := r.List(ctx, &remainingBans,
+			client.InNamespace(policy.Namespace),
+			client.MatchingFields{policyNameIndexKey: policy.Name},
+		); err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(remainingBans.Items) > 0 {
+			for i := range remainingBans.Items {
+				item := &remainingBans.Items[i]
+				if item.DeletionTimestamp.IsZero() {
+					if err := r.Delete(ctx, item); err != nil && client.IgnoreNotFound(err) != nil {
+						return ctrl.Result{}, err
+					}
+				}
+			}
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+
 		if err := r.cleanupAllEnforcers(ctx, &policy); err != nil {
 			return ctrl.Result{}, err
 		}

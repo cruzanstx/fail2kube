@@ -10,6 +10,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
@@ -480,6 +482,338 @@ func TestBannedIP_IngressPolicyEnforcer(t *testing.T) {
 		}
 		if cur.Annotations["custom.io/keep"] != "true" {
 			return fmt.Errorf("unrelated annotation lost during cleanup: %v", cur.Annotations)
+		}
+		return nil
+	})
+}
+
+func TestBannedIP_GatewayPolicyEnforcer_SecurityPolicy(t *testing.T) {
+	ns := createTestNamespace(t, "bip-gw-sp")
+
+	spGVK := schema.GroupVersionKind{
+		Group:   "gateway.envoyproxy.io",
+		Version: "v1alpha1",
+		Kind:    "SecurityPolicy",
+	}
+	sp := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "gateway.envoyproxy.io/v1alpha1",
+			"kind":       "SecurityPolicy",
+			"metadata": map[string]any{
+				"name":      "demo-security-policy",
+				"namespace": ns,
+			},
+			"spec": map[string]any{
+				"authorization": map[string]any{
+					"rules": []any{
+						map[string]any{
+							"name":   "allow-internal",
+							"action": "Allow",
+							"principal": map[string]any{
+								"clientCIDRs": []any{"10.0.0.0/8"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(suiteCtx, sp); err != nil {
+		t.Fatalf("create SecurityPolicy: %v", err)
+	}
+
+	policy := newBaseBanPolicy(ns, "gw-sp-policy", v1alpha1.EnforcementGatewayPolicy)
+	policy.Spec.Enforcement.TargetRef = &v1alpha1.ObjectRef{
+		APIVersion: "gateway.envoyproxy.io/v1alpha1",
+		Kind:       "SecurityPolicy",
+		Name:       "demo-security-policy",
+	}
+	if err := k8sClient.Create(suiteCtx, policy); err != nil {
+		t.Fatalf("create GatewayPolicy BanPolicy: %v", err)
+	}
+	waitForPolicyReady(t, ns, policy.Name)
+
+	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
+	ban1 := &v1alpha1.BannedIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-ban-1", Namespace: ns},
+		Spec: v1alpha1.BannedIPSpec{
+			IP:         "203.0.113.42",
+			PolicyName: policy.Name,
+			ExpiresAt:  &expires,
+		},
+	}
+	ban2 := &v1alpha1.BannedIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-ban-2", Namespace: ns},
+		Spec: v1alpha1.BannedIPSpec{
+			IP:         "2001:db8::5",
+			PolicyName: policy.Name,
+			ExpiresAt:  &expires,
+		},
+	}
+	if err := k8sClient.Create(suiteCtx, ban1); err != nil {
+		t.Fatalf("create ban1: %v", err)
+	}
+	if err := k8sClient.Create(suiteCtx, ban2); err != nil {
+		t.Fatalf("create ban2: %v", err)
+	}
+
+	spKey := types.NamespacedName{Name: "demo-security-policy", Namespace: ns}
+	managedRuleName := enforcer.ManagedGatewayRuleName(policy)
+
+	eventually(t, 15*time.Second, 150*time.Millisecond, "SecurityPolicy synced with managed Deny rule", func() error {
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(spGVK)
+		if err := k8sClient.Get(suiteCtx, spKey, cur); err != nil {
+			return err
+		}
+		rules, _, _ := unstructured.NestedSlice(cur.Object, "spec", "authorization", "rules")
+		if len(rules) != 2 {
+			return fmt.Errorf("expected 2 rules, got %+v", rules)
+		}
+		managed := rules[0].(map[string]any)
+		if managed["name"] != managedRuleName || managed["action"] != "Deny" {
+			return fmt.Errorf("unexpected managed rule: %+v", managed)
+		}
+		cidrs, _, _ := unstructured.NestedStringSlice(managed, "principal", "clientCIDRs")
+		want := []string{"203.0.113.42/32", "2001:db8::5/128"}
+		if !slices.Equal(cidrs, want) {
+			return fmt.Errorf("clientCIDRs = %v, want %v", cidrs, want)
+		}
+		if rules[1].(map[string]any)["name"] != "allow-internal" {
+			return fmt.Errorf("user rule lost: %+v", rules)
+		}
+		return nil
+	})
+
+	// Switch policy to DryRun -> managed rule removed, user rule preserved, BannedIP becomes DryRun.
+	var latestPolicy v1alpha1.BanPolicy
+	if err := k8sClient.Get(suiteCtx, types.NamespacedName{Name: policy.Name, Namespace: ns}, &latestPolicy); err != nil {
+		t.Fatalf("get BanPolicy: %v", err)
+	}
+	latestPolicy.Spec.Enforcement.Mode = v1alpha1.EnforcementDryRun
+	if err := k8sClient.Update(suiteCtx, &latestPolicy); err != nil {
+		t.Fatalf("switch BanPolicy to DryRun: %v", err)
+	}
+
+	eventually(t, 15*time.Second, 150*time.Millisecond, "SecurityPolicy cleaned up on DryRun switch", func() error {
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(spGVK)
+		if err := k8sClient.Get(suiteCtx, spKey, cur); err != nil {
+			return err
+		}
+		rules, _, _ := unstructured.NestedSlice(cur.Object, "spec", "authorization", "rules")
+		if len(rules) != 1 || rules[0].(map[string]any)["name"] != "allow-internal" {
+			return fmt.Errorf("expected only user rule after DryRun cleanup, got %+v", rules)
+		}
+		var b v1alpha1.BannedIP
+		if err := k8sClient.Get(suiteCtx, types.NamespacedName{Name: "gw-ban-1", Namespace: ns}, &b); err != nil {
+			return err
+		}
+		if b.Status.Enforced {
+			return fmt.Errorf("expected Enforced=false after DryRun switch")
+		}
+		return nil
+	})
+}
+
+func TestBannedIP_GatewayPolicyEnforcer_CiliumNetworkPolicy(t *testing.T) {
+	ns := createTestNamespace(t, "bip-gw-cnp")
+
+	cnpGVK := schema.GroupVersionKind{
+		Group:   "cilium.io",
+		Version: "v2",
+		Kind:    "CiliumNetworkPolicy",
+	}
+	cnp := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumNetworkPolicy",
+			"metadata": map[string]any{
+				"name":      "demo-cnp",
+				"namespace": ns,
+			},
+			"spec": map[string]any{
+				"endpointSelector": map[string]any{
+					"matchLabels": map[string]any{"app": "demo-app"},
+				},
+				"ingressDeny": []any{
+					map[string]any{
+						"fromCIDR": []any{"192.0.2.0/24"},
+					},
+				},
+			},
+		},
+	}
+	if err := k8sClient.Create(suiteCtx, cnp); err != nil {
+		t.Fatalf("create CiliumNetworkPolicy: %v", err)
+	}
+
+	policy := newBaseBanPolicy(ns, "gw-cnp-policy", v1alpha1.EnforcementGatewayPolicy)
+	policy.Spec.Enforcement.TargetRef = &v1alpha1.ObjectRef{
+		APIVersion: "cilium.io/v2",
+		Kind:       "CiliumNetworkPolicy",
+		Name:       "demo-cnp",
+	}
+	if err := k8sClient.Create(suiteCtx, policy); err != nil {
+		t.Fatalf("create Cilium BanPolicy: %v", err)
+	}
+	waitForPolicyReady(t, ns, policy.Name)
+
+	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
+	ban := &v1alpha1.BannedIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "cnp-ban-1", Namespace: ns},
+		Spec: v1alpha1.BannedIPSpec{
+			IP:         "198.51.100.77",
+			PolicyName: policy.Name,
+			ExpiresAt:  &expires,
+		},
+	}
+	if err := k8sClient.Create(suiteCtx, ban); err != nil {
+		t.Fatalf("create ban: %v", err)
+	}
+
+	cnpKey := types.NamespacedName{Name: "demo-cnp", Namespace: ns}
+	eventually(t, 15*time.Second, 150*time.Millisecond, "CiliumNetworkPolicy synced with managed ingressDeny", func() error {
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(cnpGVK)
+		if err := k8sClient.Get(suiteCtx, cnpKey, cur); err != nil {
+			return err
+		}
+		denyRules, _, _ := unstructured.NestedSlice(cur.Object, "spec", "ingressDeny")
+		if len(denyRules) != 2 {
+			return fmt.Errorf("expected 2 ingressDeny rules, got %+v", denyRules)
+		}
+		managedCIDRs, _, _ := unstructured.NestedStringSlice(denyRules[1].(map[string]any), "fromCIDR")
+		if !slices.Equal(managedCIDRs, []string{"198.51.100.77/32"}) {
+			return fmt.Errorf("managed fromCIDR = %v, want [198.51.100.77/32]", managedCIDRs)
+		}
+		return nil
+	})
+
+	if err := k8sClient.Delete(suiteCtx, ban); err != nil {
+		t.Fatalf("delete ban: %v", err)
+	}
+	eventually(t, 15*time.Second, 150*time.Millisecond, "CiliumNetworkPolicy cleaned up after last ban removed", func() error {
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(cnpGVK)
+		if err := k8sClient.Get(suiteCtx, cnpKey, cur); err != nil {
+			return err
+		}
+		denyRules, _, _ := unstructured.NestedSlice(cur.Object, "spec", "ingressDeny")
+		if len(denyRules) != 1 {
+			return fmt.Errorf("expected only user ingressDeny rule after cleanup, got %+v", denyRules)
+		}
+		return nil
+	})
+}
+
+func TestBannedIP_AdminNetworkPolicyEnforcer_AndModeSwitch(t *testing.T) {
+	ns := createTestNamespace(t, "bip-anp")
+
+	anpGVK := schema.GroupVersionKind{
+		Group:   "policy.networking.k8s.io",
+		Version: "v1alpha1",
+		Kind:    "AdminNetworkPolicy",
+	}
+
+	// Start in NetworkPolicy mode (no targetRef required).
+	policy := newBaseBanPolicy(ns, "mode-switch-policy", v1alpha1.EnforcementNetworkPolicy)
+	if err := k8sClient.Create(suiteCtx, policy); err != nil {
+		t.Fatalf("create BanPolicy: %v", err)
+	}
+	waitForPolicyReady(t, ns, policy.Name)
+
+	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
+	ban := &v1alpha1.BannedIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "anp-ban-1", Namespace: ns},
+		Spec: v1alpha1.BannedIPSpec{
+			IP:         "203.0.113.88",
+			PolicyName: policy.Name,
+			ExpiresAt:  &expires,
+		},
+	}
+	if err := k8sClient.Create(suiteCtx, ban); err != nil {
+		t.Fatalf("create BannedIP: %v", err)
+	}
+
+	npKey := types.NamespacedName{Name: enforcer.ManagedNetworkPolicyName(policy), Namespace: ns}
+	anpKey := types.NamespacedName{Name: enforcer.ManagedAdminNetworkPolicyName(policy)}
+
+	eventually(t, 15*time.Second, 150*time.Millisecond, "initial NetworkPolicy created", func() error {
+		var np networkingv1.NetworkPolicy
+		return k8sClient.Get(suiteCtx, npKey, &np)
+	})
+
+	// Switch from NetworkPolicy -> AdminNetworkPolicy with priority 25 (still no targetRef).
+	var latest v1alpha1.BanPolicy
+	if err := k8sClient.Get(suiteCtx, types.NamespacedName{Name: policy.Name, Namespace: ns}, &latest); err != nil {
+		t.Fatalf("get BanPolicy: %v", err)
+	}
+	prio := int32(25)
+	latest.Spec.Enforcement.Mode = v1alpha1.EnforcementAdminNetworkPolicy
+	latest.Spec.Enforcement.AdminNetworkPolicyPriority = &prio
+	if err := k8sClient.Update(suiteCtx, &latest); err != nil {
+		t.Fatalf("update BanPolicy to AdminNetworkPolicy: %v", err)
+	}
+
+	eventually(t, 15*time.Second, 150*time.Millisecond, "switched to AdminNetworkPolicy and cleaned up NetworkPolicy", func() error {
+		var np networkingv1.NetworkPolicy
+		if err := k8sClient.Get(suiteCtx, npKey, &np); !apierrors.IsNotFound(err) {
+			return fmt.Errorf("expected old NetworkPolicy deleted, got err=%v", err)
+		}
+		anp := &unstructured.Unstructured{}
+		anp.SetGroupVersionKind(anpGVK)
+		if err := k8sClient.Get(suiteCtx, anpKey, anp); err != nil {
+			return err
+		}
+		gotPrio, _, _ := unstructured.NestedInt64(anp.Object, "spec", "priority")
+		if gotPrio != 25 {
+			return fmt.Errorf("priority = %d, want 25", gotPrio)
+		}
+		ingressRules, _, _ := unstructured.NestedSlice(anp.Object, "spec", "ingress")
+		if len(ingressRules) != 1 {
+			return fmt.Errorf("expected 1 ingress rule, got %+v", ingressRules)
+		}
+		fromPeers, _, _ := unstructured.NestedSlice(ingressRules[0].(map[string]any), "from")
+		networks, _, _ := unstructured.NestedStringSlice(fromPeers[0].(map[string]any), "networks")
+		if !slices.Equal(networks, []string{"203.0.113.88/32"}) {
+			return fmt.Errorf("networks = %v, want [203.0.113.88/32]", networks)
+		}
+		var b v1alpha1.BannedIP
+		if err := k8sClient.Get(suiteCtx, types.NamespacedName{Name: ban.Name, Namespace: ns}, &b); err != nil {
+			return err
+		}
+		cond := meta.FindStatusCondition(b.Status.Conditions, "Ready")
+		if cond == nil || cond.Message != "Enforced via AdminNetworkPolicy" {
+			return fmt.Errorf("unexpected Ready condition: %+v", cond)
+		}
+		return nil
+	})
+
+	// Deleting BanPolicy cleans up the cluster-scoped AdminNetworkPolicy via finalizer.
+	if err := k8sClient.Delete(suiteCtx, &latest); err != nil {
+		t.Fatalf("delete BanPolicy: %v", err)
+	}
+	eventually(t, 15*time.Second, 150*time.Millisecond, "cluster-scoped AdminNetworkPolicy deleted on BanPolicy deletion", func() error {
+		anp := &unstructured.Unstructured{}
+		anp.SetGroupVersionKind(anpGVK)
+		if err := k8sClient.Get(suiteCtx, anpKey, anp); !apierrors.IsNotFound(err) {
+			return fmt.Errorf("expected AdminNetworkPolicy NotFound, got err=%v", err)
+		}
+		return nil
+	})
+}
+
+func waitForPolicyReady(t *testing.T, ns, name string) {
+	t.Helper()
+	key := types.NamespacedName{Name: name, Namespace: ns}
+	eventually(t, 10*time.Second, 50*time.Millisecond, "BanPolicy reconciled and cached", func() error {
+		var p v1alpha1.BanPolicy
+		if err := k8sClient.Get(suiteCtx, key, &p); err != nil {
+			return err
+		}
+		if p.Status.ObservedGeneration == 0 {
+			return fmt.Errorf("BanPolicy %s not yet reconciled", key)
 		}
 		return nil
 	})

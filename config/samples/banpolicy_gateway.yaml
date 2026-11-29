@@ -1,0 +1,27 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: web-gateway-jail
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: web-api
+  detection:
+    preset: http-401
+    trustedProxyHops: 1
+  threshold:
+    maxRetry: 10
+    findTime: 2m
+    banDuration: 30m
+  enforcement:
+    # Enforces bans via an Envoy Gateway SecurityPolicy (gateway.envoyproxy.io/v1alpha1)
+    # or Cilium CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy (cilium.io/v2).
+    mode: GatewayPolicy
+    targetRef:
+      apiVersion: gateway.envoyproxy.io/v1alpha1
+      kind: SecurityPolicy
+      name: web-api-security-policy
+  allowlist:
+    - 10.0.0.0/8
+  maxActiveBans: 100

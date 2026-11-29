@@ -1,0 +1,24 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: ssh-admin-netpol-jail
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: bastion
+  detection:
+    preset: sshd
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+  enforcement:
+    # Enforces explicit Deny rules using cluster-scoped policy.networking.k8s.io/v1alpha1
+    # AdminNetworkPolicy (overrides namespace NetworkPolicies without additive-union conflicts).
+    mode: AdminNetworkPolicy
+    adminNetworkPolicyPriority: 50
+  allowlist:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  maxActiveBans: 100
