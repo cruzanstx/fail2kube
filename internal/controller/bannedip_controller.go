@@ -66,10 +66,11 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if policyErr != nil && !policyMissing {
 		return ctrl.Result{}, policyErr
 	}
+	policyDeleting := !policyMissing && !policy.DeletionTimestamp.IsZero()
 
 	if !ban.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&ban, bannedIPFinalizer) {
-			if !policyMissing {
+			if !policyMissing && !policyDeleting {
 				if err := r.syncPolicyEnforcement(ctx, &policy, ban.Name); err != nil {
 					return ctrl.Result{}, err
 				}
@@ -82,8 +83,8 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	if policyMissing {
-		logger.Info("BanPolicy not found; removing orphaned BannedIP", "policy", ban.Spec.PolicyName)
+	if policyMissing || policyDeleting {
+		logger.Info("BanPolicy missing or terminating; removing BannedIP", "policy", ban.Spec.PolicyName)
 		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &ban))
 	}
 
@@ -155,6 +156,9 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 func (r *BannedIPReconciler) syncPolicyEnforcement(ctx context.Context, policy *v1alpha1.BanPolicy, excludeName string) error {
+	if !policy.DeletionTimestamp.IsZero() {
+		return nil
+	}
 	if policy.Spec.Enforcement.Mode == v1alpha1.EnforcementDryRun {
 		// Clean up any enforcement artifacts left over if the policy switched to DryRun.
 		for _, enf := range r.Enforcers {

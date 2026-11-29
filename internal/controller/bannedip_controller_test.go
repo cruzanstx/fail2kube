@@ -531,6 +531,7 @@ func TestBannedIP_GatewayPolicyEnforcer_SecurityPolicy(t *testing.T) {
 	if err := k8sClient.Create(suiteCtx, policy); err != nil {
 		t.Fatalf("create GatewayPolicy BanPolicy: %v", err)
 	}
+	waitForPolicyReady(t, ns, policy.Name)
 
 	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
 	ban1 := &v1alpha1.BannedIP{
@@ -656,6 +657,7 @@ func TestBannedIP_GatewayPolicyEnforcer_CiliumNetworkPolicy(t *testing.T) {
 	if err := k8sClient.Create(suiteCtx, policy); err != nil {
 		t.Fatalf("create Cilium BanPolicy: %v", err)
 	}
+	waitForPolicyReady(t, ns, policy.Name)
 
 	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
 	ban := &v1alpha1.BannedIP{
@@ -719,6 +721,7 @@ func TestBannedIP_AdminNetworkPolicyEnforcer_AndModeSwitch(t *testing.T) {
 	if err := k8sClient.Create(suiteCtx, policy); err != nil {
 		t.Fatalf("create BanPolicy: %v", err)
 	}
+	waitForPolicyReady(t, ns, policy.Name)
 
 	expires := metav1.NewTime(time.Now().Add(5 * time.Minute))
 	ban := &v1alpha1.BannedIP{
@@ -796,6 +799,21 @@ func TestBannedIP_AdminNetworkPolicyEnforcer_AndModeSwitch(t *testing.T) {
 		anp.SetGroupVersionKind(anpGVK)
 		if err := k8sClient.Get(suiteCtx, anpKey, anp); !apierrors.IsNotFound(err) {
 			return fmt.Errorf("expected AdminNetworkPolicy NotFound, got err=%v", err)
+		}
+		return nil
+	})
+}
+
+func waitForPolicyReady(t *testing.T, ns, name string) {
+	t.Helper()
+	key := types.NamespacedName{Name: name, Namespace: ns}
+	eventually(t, 10*time.Second, 50*time.Millisecond, "BanPolicy reconciled and cached", func() error {
+		var p v1alpha1.BanPolicy
+		if err := k8sClient.Get(suiteCtx, key, &p); err != nil {
+			return err
+		}
+		if p.Status.ObservedGeneration == 0 {
+			return fmt.Errorf("BanPolicy %s not yet reconciled", key)
 		}
 		return nil
 	})
