@@ -1,0 +1,60 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "fail2kube.fullname" . }}-alerts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "fail2kube.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: fail2kube.rules
+      rules:
+        - alert: Fail2KubeControllerDown
+          expr: absent(up{namespace="{{ .Release.Namespace }}", service="{{ include "fail2kube.fullname" . }}-controller-manager-metrics"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Fail2Kube controller-manager is down"
+            description: "No healthy fail2kube-controller-manager metrics target has been scraped in namespace {{ .Release.Namespace }} for 5 minutes."
+
+        - alert: Fail2KubeMaxBansReached
+          expr: increase(fail2kube_max_bans_rejected_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BanPolicy {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.policy }}" }} hit maxActiveBans"
+            description: "Fail2Kube rejected new IP bans for BanPolicy {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.policy }}" }} because spec.maxActiveBans was reached."
+
+        - alert: Fail2KubeNetworkPolicyConflict
+          expr: fail2kube_networkpolicy_conflicts > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "NetworkPolicy conflict detected for BanPolicy {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.policy }}" }}"
+            description: "BanPolicy {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.policy }}" }} has {{ "{{ $value }}" }} overlapping allow-all NetworkPolicy resource(s) that bypass IP ban enforcement."
+
+        - alert: Fail2KubeReconcileErrors
+          expr: rate(controller_runtime_reconcile_errors_total{controller=~"banpolicy|bannedip"}[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Fail2Kube {{ `{{ $labels.controller }}` }} controller reconcile errors"
+            description: 'Controller {{ `{{ $labels.controller }}` }} is experiencing reconciliation errors ({{ `{{ $value | printf "%.2f" }}` }}/s over 5m), which may prevent ban enforcement.'
+
+        - alert: Fail2KubeHighBanSpike
+          expr: sum by (namespace, policy) (increase(fail2kube_bans_created_total[5m])) > 50
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High ban creation spike on BanPolicy {{ `{{ $labels.namespace }}` }}/{{ `{{ $labels.policy }}` }}"
+            description: 'BanPolicy {{ `{{ $labels.namespace }}` }}/{{ `{{ $labels.policy }}` }} created more than 50 bans in the last 5 minutes (current: {{ `{{ $value | printf "%.0f" }}` }}).'
+{{- end }}

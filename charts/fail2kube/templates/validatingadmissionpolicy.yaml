@@ -1,0 +1,83 @@
+{{- if .Values.admission.enabled -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "fail2kube.fullname" . }}-banpolicy-validation
+  labels:
+    {{- include "fail2kube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["fail2kube.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["banpolicies"]
+  validations:
+    - expression: "!has(object.spec.allowlist) || object.spec.allowlist.all(entry, isIP(entry) || isCIDR(entry))"
+      message: "every entry in spec.allowlist must be a valid IPv4/IPv6 address or CIDR"
+      reason: Invalid
+    - expression: "!has(object.spec.maxActiveBans) || (object.spec.maxActiveBans >= 1 && object.spec.maxActiveBans <= 10000)"
+      message: "spec.maxActiveBans must be between 1 and 10000"
+      reason: Invalid
+    - expression: "!has(object.spec.threshold.increment) || !has(object.spec.threshold.increment.maxBanDuration) || object.spec.threshold.increment.maxBanDuration == '' || duration(object.spec.threshold.increment.maxBanDuration) == duration('0s') || duration(object.spec.threshold.increment.maxBanDuration) >= duration(object.spec.threshold.banDuration)"
+      message: "spec.threshold.increment.maxBanDuration must be greater than or equal to spec.threshold.banDuration when set"
+      reason: Invalid
+    - expression: "!(object.spec.enforcement.mode in ['IngressPolicy', 'GatewayPolicy']) || (has(object.spec.enforcement.targetRef) && has(object.spec.enforcement.targetRef.kind) && size(object.spec.enforcement.targetRef.kind) > 0 && has(object.spec.enforcement.targetRef.name) && size(object.spec.enforcement.targetRef.name) > 0)"
+      message: "spec.enforcement.targetRef.kind and spec.enforcement.targetRef.name must be non-empty for IngressPolicy and GatewayPolicy modes"
+      reason: Invalid
+    - expression: "duration(object.spec.threshold.findTime) > duration('0s') && duration(object.spec.threshold.banDuration) >= duration(object.spec.threshold.findTime)"
+      message: "spec.threshold.findTime must be positive and spec.threshold.banDuration must be greater than or equal to spec.threshold.findTime"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "fail2kube.fullname" . }}-banpolicy-validation-binding
+  labels:
+    {{- include "fail2kube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  policyName: {{ include "fail2kube.fullname" . }}-banpolicy-validation
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "fail2kube.fullname" . }}-bannedip-validation
+  labels:
+    {{- include "fail2kube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["fail2kube.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["bannedips"]
+  validations:
+    - expression: "has(object.spec.ip) && (isIP(object.spec.ip) || isCIDR(object.spec.ip))"
+      message: "spec.ip must be a valid IPv4/IPv6 address or CIDR"
+      reason: Invalid
+    - expression: "has(object.spec.policyName) && size(object.spec.policyName) > 0"
+      message: "spec.policyName must be non-empty"
+      reason: Invalid
+    - expression: "!has(object.spec.offenseCount) || object.spec.offenseCount >= 1"
+      message: "spec.offenseCount must be at least 1 when set"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "fail2kube.fullname" . }}-bannedip-validation-binding
+  labels:
+    {{- include "fail2kube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  policyName: {{ include "fail2kube.fullname" . }}-bannedip-validation
+  validationActions:
+    - Deny
+{{- end }}

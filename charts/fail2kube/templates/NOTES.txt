@@ -1,0 +1,22 @@
+fail2kube has been installed in namespace {{ .Release.Namespace }}.
+
+1. Check controller status:
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "fail2kube.name" . }},app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Create a BanPolicy to start protecting workloads:
+   kubectl get banpolicies -A
+   kubectl get bannedips -A
+{{- if .Values.metrics.enabled }}
+
+3. Metrics are exposed on Service {{ include "fail2kube.fullname" . }}-controller-manager-metrics:{{ .Values.metrics.service.port }} (/metrics).
+{{- if .Values.metrics.serviceMonitor.enabled }}
+   ServiceMonitor enabled for Prometheus Operator scraping.
+{{- end }}
+{{- if .Values.metrics.prometheusRule.enabled }}
+   PrometheusRule alerting rules enabled.
+{{- end }}
+{{- end }}
+{{- if .Values.admission.enabled }}
+
+4. ValidatingAdmissionPolicy resources enabled (requires Kubernetes >= 1.30).
+{{- end }}

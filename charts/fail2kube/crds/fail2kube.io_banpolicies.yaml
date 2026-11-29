@@ -1,0 +1,422 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.2
+  name: banpolicies.fail2kube.io
+spec:
+  group: fail2kube.io
+  names:
+    kind: BanPolicy
+    listKind: BanPolicyList
+    plural: banpolicies
+    shortNames:
+    - bp
+    singular: banpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.enforcement.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.watchedPods
+      name: Watched Pods
+      type: integer
+    - jsonPath: .status.activeBans
+      name: Active Bans
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: BanPolicy is the Schema for the banpolicies API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: BanPolicySpec defines a Fail2Ban jail in Kubernetes.
+            properties:
+              allowlist:
+                description: Allowlist contains IPs or CIDRs that must never be banned
+                  (Fail2Ban ignoreip).
+                items:
+                  type: string
+                type: array
+              detection:
+                description: DetectionSpec configures how pod logs are parsed to detect
+                  offending client IPs.
+                properties:
+                  containerName:
+                    description: ContainerName optionally restricts log tailing to
+                      a single container.
+                    type: string
+                  ignorePatterns:
+                    description: |-
+                      IgnorePatterns lists Go-compatible regexes (Fail2Ban ignoreregex); lines matching
+                      any ignore pattern are skipped before failregex evaluation.
+                    items:
+                      type: string
+                    type: array
+                  ipField:
+                    description: |-
+                      IPField optionally specifies a JSON log key (e.g. "remote_addr" or "x_forwarded_for")
+                      instead of regex capture group extraction.
+                    type: string
+                  pattern:
+                    description: |-
+                      Pattern is a Go-compatible regex matching a failed attempt (Fail2Ban failregex).
+                      Must contain a named capture group `(?P<ip>...)` unless IPField is set.
+                      Optional when Patterns or Preset is specified.
+                    type: string
+                  patterns:
+                    description: |-
+                      Patterns lists multiple Go-compatible failregex patterns; a match on any pattern counts.
+                      Each pattern must contain `(?P<ip>...)` unless IPField is set.
+                    items:
+                      type: string
+                    type: array
+                  preset:
+                    description: |-
+                      Preset selects a built-in Fail2Ban filter preset providing default failregex
+                      and ignoreregex patterns. Can be combined with custom Pattern/Patterns/IgnorePatterns.
+                    enum:
+                    - ""
+                    - sshd
+                    - nginx-http-auth
+                    - http-401
+                    - http-404-scan
+                    - postgres-auth
+                    type: string
+                  trustedProxyHops:
+                    default: 0
+                    description: |-
+                      TrustedProxyHops controls how many right-most hops to strip when parsing
+                      comma-separated X-Forwarded-For values (0 = use raw IP).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: at least one of detection.pattern, detection.patterns,
+                    or detection.preset must be set
+                  rule: (has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns)
+                    && size(self.patterns) > 0) || (has(self.preset) && size(self.preset)
+                    > 0)
+              enforcement:
+                description: EnforcementSpec selects how bans are enforced in Kubernetes.
+                properties:
+                  adminNetworkPolicyPriority:
+                    default: 50
+                    description: |-
+                      AdminNetworkPolicyPriority sets the evaluation priority (0..1000, lower runs first)
+                      on the managed policy.networking.k8s.io/v1alpha1 AdminNetworkPolicy when Mode is AdminNetworkPolicy.
+                    format: int32
+                    maximum: 1000
+                    minimum: 0
+                    type: integer
+                  ingressDenylistAnnotation:
+                    default: nginx.ingress.kubernetes.io/denylist-source-range
+                    description: |-
+                      IngressDenylistAnnotation specifies the annotation key on the target networking.k8s.io/v1
+                      Ingress resource used to store comma-separated denied CIDRs when Mode is IngressPolicy.
+                    type: string
+                  mode:
+                    default: DryRun
+                    description: Mode selects the enforcement backend.
+                    enum:
+                    - DryRun
+                    - NetworkPolicy
+                    - IngressPolicy
+                    - GatewayPolicy
+                    - AdminNetworkPolicy
+                    type: string
+                  targetPodSelector:
+                    description: |-
+                      TargetPodSelector overrides Selector when enforcement targets different pods
+                      than log detection (e.g. tailing app logs, blocking at ingress controller pods).
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  targetRef:
+                    description: TargetRef references an Ingress, Gateway, or Policy
+                      resource for L7 modes.
+                    properties:
+                      apiVersion:
+                        type: string
+                      kind:
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                    required:
+                    - kind
+                    - name
+                    type: object
+                required:
+                - mode
+                type: object
+              maxActiveBans:
+                default: 100
+                description: MaxActiveBans caps simultaneous bans for this policy
+                  to limit blast radius.
+                format: int32
+                minimum: 1
+                type: integer
+              selector:
+                description: Selector matches the pods whose logs will be watched.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              threshold:
+                description: ThresholdSpec configures Fail2Ban retry counting, ban
+                  duration, and optional escalation.
+                properties:
+                  banDuration:
+                    description: BanDuration is how long an IP stays banned on first
+                      offense (e.g. "1h").
+                    format: duration
+                    type: string
+                  findTime:
+                    description: FindTime is the sliding window for counting retries
+                      (e.g. "5m").
+                    format: duration
+                    type: string
+                  increment:
+                    description: |-
+                      Increment optionally enables Fail2Ban-style progressive bantime escalation
+                      for repeat offenders (recidive).
+                    properties:
+                      enabled:
+                        description: Enabled turns on progressive ban duration escalation
+                          for repeat offenders.
+                        type: boolean
+                      maxBanDuration:
+                        description: |-
+                          MaxBanDuration caps the escalated ban duration (e.g. "24h").
+                          If unset or 0s, escalated bans are uncapped.
+                        format: duration
+                        type: string
+                      multiplier:
+                        default: 2
+                        description: |-
+                          Multiplier scales the ban duration exponentially on repeat offenses:
+                          banDuration * Multiplier^(offenseCount - 1).
+                        format: int32
+                        minimum: 2
+                        type: integer
+                      recidiveWindow:
+                        default: 24h
+                        description: RecidiveWindow defines how long past offenses
+                          are remembered for escalation (default "24h").
+                        format: duration
+                        type: string
+                    required:
+                    - enabled
+                    type: object
+                  maxRetry:
+                    default: 5
+                    description: MaxRetry is the number of matches within FindTime
+                      that triggers a ban.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - banDuration
+                - findTime
+                - maxRetry
+                type: object
+            required:
+            - detection
+            - enforcement
+            - selector
+            - threshold
+            type: object
+            x-kubernetes-validations:
+            - message: banDuration must be greater than or equal to findTime
+              rule: duration(self.threshold.banDuration) >= duration(self.threshold.findTime)
+            - message: enforcement.targetRef is required for L7 enforcement modes
+              rule: self.enforcement.mode in ['DryRun', 'NetworkPolicy', 'AdminNetworkPolicy']
+                || has(self.enforcement.targetRef)
+          status:
+            description: BanPolicyStatus reports the observed runtime state of a BanPolicy
+              jail.
+            properties:
+              activeBans:
+                format: int32
+                type: integer
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              conflictingPolicies:
+                items:
+                  type: string
+                type: array
+              observedGeneration:
+                format: int64
+                type: integer
+              watchedPods:
+                format: int32
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
