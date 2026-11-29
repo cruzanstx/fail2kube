@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +23,12 @@ import (
 	"github.com/cruzanstx/fail2kube/internal/metrics"
 )
 
+const (
+	defaultInitialBackoff  = time.Second
+	defaultMaxBackoff      = 30 * time.Second
+	defaultMaxDedupEntries = 1024
+)
+
 // PodTailer streams logs from pods matched by a BanPolicy and creates BannedIP CRs on threshold breaches.
 type PodTailer struct {
 	KubeClient kubernetes.Interface
@@ -29,46 +37,229 @@ type PodTailer struct {
 	Extractor  *Extractor
 	Window     *SlidingWindow
 	Recorder   record.EventRecorder
+
+	// Optional test overrides for reconnect backoff.
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+}
+
+// lineDeduper tracks the highest seen Kubernetes log timestamp for a single container
+// and a bounded set of line hashes seen at that exact timestamp, preventing double-counting
+// of boundary-second lines redelivered across stream reconnects or container restarts.
+type lineDeduper struct {
+	hasLast    bool
+	lastTS     time.Time
+	seenAtLast map[[sha256.Size]byte]struct{}
+	order      [][sha256.Size]byte
+	maxEntries int
+}
+
+func newLineDeduper(maxEntries int) *lineDeduper {
+	if maxEntries < 1 {
+		maxEntries = defaultMaxDedupEntries
+	}
+	return &lineDeduper{
+		seenAtLast: make(map[[sha256.Size]byte]struct{}),
+		maxEntries: maxEntries,
+	}
+}
+
+// Accept returns true if the timestamped log line has not been seen before.
+func (d *lineDeduper) Accept(ts time.Time, content string) bool {
+	h := sha256.Sum256([]byte(content))
+
+	if !d.hasLast {
+		d.hasLast = true
+		d.lastTS = ts
+		d.seenAtLast[h] = struct{}{}
+		d.order = append(d.order, h)
+		return true
+	}
+
+	if ts.Before(d.lastTS) {
+		return false
+	}
+
+	if ts.After(d.lastTS) {
+		d.lastTS = ts
+		clear(d.seenAtLast)
+		d.order = d.order[:0]
+		d.seenAtLast[h] = struct{}{}
+		d.order = append(d.order, h)
+		return true
+	}
+
+	// ts.Equal(d.lastTS)
+	if _, exists := d.seenAtLast[h]; exists {
+		return false
+	}
+	if len(d.seenAtLast) >= d.maxEntries && len(d.order) > 0 {
+		evict := d.order[0]
+		d.order = d.order[1:]
+		delete(d.seenAtLast, evict)
+	}
+	d.seenAtLast[h] = struct{}{}
+	d.order = append(d.order, h)
+	return true
+}
+
+// parseTimestampedLogLine splits a Kubernetes log line emitted with Timestamps=true
+// ("<RFC3339Nano> <raw line>") into its timestamp and original log content.
+func parseTimestampedLogLine(raw string) (time.Time, string, bool) {
+	if idx := strings.IndexByte(raw, ' '); idx > 0 {
+		if ts, err := time.Parse(time.RFC3339Nano, raw[:idx]); err == nil {
+			return ts, raw[idx+1:], true
+		}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts, "", true
+	}
+	return time.Time{}, raw, false
+}
+
+func (t *PodTailer) reconnectInitialBackoff() time.Duration {
+	if t.initialBackoff > 0 {
+		return t.initialBackoff
+	}
+	return defaultInitialBackoff
+}
+
+func (t *PodTailer) reconnectMaxBackoff() time.Duration {
+	if t.maxBackoff > 0 {
+		return t.maxBackoff
+	}
+	return defaultMaxBackoff
 }
 
 // Run tails logs from podName until ctx is cancelled, reconnecting with exponential backoff on stream errors.
+// When policy.Spec.Detection.ContainerName is empty, all containers in pod.Spec.Containers are tailed concurrently.
 func (t *PodTailer) Run(ctx context.Context, podName string) {
+	if t.KubeClient == nil || t.Policy == nil {
+		return
+	}
+
+	containers, ok := t.resolveContainers(ctx, podName)
+	if !ok || len(containers) == 0 {
+		return
+	}
+
+	if len(containers) == 1 {
+		t.runContainer(ctx, podName, containers[0])
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, containerName := range containers {
+		wg.Add(1)
+		go func(c string) {
+			defer wg.Done()
+			t.runContainer(ctx, podName, c)
+		}(containerName)
+	}
+	wg.Wait()
+}
+
+func (t *PodTailer) resolveContainers(ctx context.Context, podName string) ([]string, bool) {
+	if c := t.Policy.Spec.Detection.ContainerName; c != "" {
+		return []string{c}, true
+	}
+
 	logger := log.FromContext(ctx).WithValues("policy", t.Policy.Name, "pod", podName)
+	backoff := t.reconnectInitialBackoff()
+	maxBackoff := t.reconnectMaxBackoff()
+
+	for {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+
+		pod, err := t.KubeClient.CoreV1().Pods(t.Policy.Namespace).Get(ctx, podName, metav1.GetOptions{})
+		if err == nil {
+			containers := make([]string, 0, len(pod.Spec.Containers))
+			seen := make(map[string]struct{}, len(pod.Spec.Containers))
+			for _, c := range pod.Spec.Containers {
+				if c.Name == "" {
+					continue
+				}
+				if _, dup := seen[c.Name]; dup {
+					continue
+				}
+				seen[c.Name] = struct{}{}
+				containers = append(containers, c.Name)
+			}
+			if len(containers) == 0 {
+				return []string{""}, true
+			}
+			return containers, true
+		}
+
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		logger.Error(err, "failed to fetch pod containers; retrying", "backoff", backoff)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false
+		case <-timer.C:
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+func (t *PodTailer) runContainer(ctx context.Context, podName, containerName string) {
+	logger := log.FromContext(ctx).WithValues("policy", t.Policy.Name, "pod", podName, "container", containerName)
 	since := metav1.Now()
-	backoff := time.Second
+	initialBackoff := t.reconnectInitialBackoff()
+	maxBackoff := t.reconnectMaxBackoff()
+	backoff := initialBackoff
+	dedup := newLineDeduper(defaultMaxDedupEntries)
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		connected, err := t.streamOnce(ctx, podName, &since)
+		connected, err := t.streamOnce(ctx, podName, containerName, &since, dedup)
 		if ctx.Err() != nil {
 			return
 		}
 		if connected {
-			backoff = time.Second
+			backoff = initialBackoff
 		}
 		if err != nil {
 			logger.Error(err, "log stream ended; reconnecting", "backoff", backoff)
 		}
 
+		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(backoff):
+		case <-timer.C:
 		}
-		if backoff < 30*time.Second {
+		if backoff < maxBackoff {
 			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }
 
-func (t *PodTailer) streamOnce(ctx context.Context, podName string, since *metav1.Time) (bool, error) {
+func (t *PodTailer) streamOnce(ctx context.Context, podName, containerName string, since *metav1.Time, dedup *lineDeduper) (bool, error) {
 	opts := &corev1.PodLogOptions{
-		Container: t.Policy.Spec.Detection.ContainerName,
-		Follow:    true,
-		SinceTime: since,
+		Container:  containerName,
+		Follow:     true,
+		SinceTime:  since,
+		Timestamps: true,
 	}
 
 	stream, err := t.KubeClient.CoreV1().Pods(t.Policy.Namespace).GetLogs(podName, opts).Stream(ctx)
@@ -82,9 +273,17 @@ func (t *PodTailer) streamOnce(ctx context.Context, podName string, since *metav
 
 	for scanner.Scan() {
 		now := time.Now()
-		*since = metav1.NewTime(now)
+		ts, line, hasTS := parseTimestampedLogLine(scanner.Text())
+		if hasTS {
+			if dedup != nil && !dedup.Accept(ts, line) {
+				continue
+			}
+			*since = metav1.NewTime(ts)
+		} else {
+			*since = metav1.NewTime(now)
+		}
 
-		ip, ok := t.Extractor.ExtractIP(scanner.Text())
+		ip, ok := t.Extractor.ExtractIP(line)
 		if !ok {
 			continue
 		}
