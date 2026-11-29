@@ -3,7 +3,7 @@ KIND_CLUSTER ?= fail2kube-dev
 CONTROLLER_GEN ?= $(shell command -v controller-gen 2>/dev/null || echo $(HOME)/go/bin/controller-gen)
 ENVTEST ?= $(shell command -v setup-envtest 2>/dev/null || echo $(HOME)/go/bin/setup-envtest)
 
-.PHONY: all manifests generate fmt vet test build run install uninstall docker-build kind-load deploy undeploy
+.PHONY: all manifests generate fmt vet test build build-cli run install uninstall docker-build kind-load deploy undeploy
 
 all: build
 
@@ -24,6 +24,9 @@ test: manifests generate fmt vet
 
 build: manifests generate fmt vet
 	go build -o bin/manager ./cmd/main.go
+
+build-cli:
+	go build -o bin/kubectl-fail2kube ./cmd/kubectl-fail2kube
 
 run: manifests generate fmt vet
 	go run ./cmd/main.go
