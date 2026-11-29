@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fail2kube-controller-manager-metrics
+  namespace: fail2kube-system
+  labels:
+    app.kubernetes.io/name: fail2kube
+    control-plane: controller-manager
+spec:
+  selector:
+    app.kubernetes.io/name: fail2kube
+    control-plane: controller-manager
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: fail2kube-controller-manager
+  namespace: fail2kube-system
+  labels:
+    app.kubernetes.io/name: fail2kube
+    control-plane: controller-manager
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fail2kube
+      control-plane: controller-manager
+  namespaceSelector:
+    matchNames:
+      - fail2kube-system
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s

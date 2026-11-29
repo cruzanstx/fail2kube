@@ -1,0 +1,405 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Fail2Kube controller observability dashboard covering active bans, ban rates, watched pods, max-bans rejections, NetworkPolicy conflicts, and reconcile errors.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 100 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(fail2kube_active_bans{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "Active Bans",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Bans",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(fail2kube_watched_pods{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "Watched Pods",
+          "refId": "A"
+        }
+      ],
+      "title": "Watched Pods",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(fail2kube_networkpolicy_conflicts{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "Conflicts",
+          "refId": "A"
+        }
+      ],
+      "title": "NetworkPolicy Conflicts",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(fail2kube_max_bans_rejected_total{namespace=~\"$namespace\", policy=~\"$policy\"}[1h]))",
+          "legendFormat": "Rejected (1h)",
+          "refId": "A"
+        }
+      ],
+      "title": "Max-Bans Rejections (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy) (fail2kube_active_bans{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "{{namespace}}/{{policy}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Active Bans by Policy",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy, source) (rate(fail2kube_bans_created_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "created {{namespace}}/{{policy}} ({{source}})",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (namespace, policy) (rate(fail2kube_bans_escalated_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "escalated {{namespace}}/{{policy}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (namespace, policy) (rate(fail2kube_bans_expired_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "expired {{namespace}}/{{policy}}",
+          "refId": "C"
+        }
+      ],
+      "title": "Ban Lifecycle Rate (Created / Escalated / Expired)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy) (fail2kube_watched_pods{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "{{namespace}}/{{policy}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Watched Pods by Policy",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy) (rate(fail2kube_log_matches_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "{{namespace}}/{{policy}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Log Detection Match Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy) (rate(fail2kube_max_bans_rejected_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "max-bans rejected {{namespace}}/{{policy}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (namespace, policy) (fail2kube_networkpolicy_conflicts{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "netpol conflicts {{namespace}}/{{policy}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Max-Bans Rejections & NetworkPolicy Conflicts",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 10,
+      "targets": [
+        {
+          "expr": "sum by (controller) (rate(controller_runtime_reconcile_errors_total{controller=~\"banpolicy|bannedip\"}[5m]))",
+          "legendFormat": "{{controller}} errors/s",
+          "refId": "A"
+        }
+      ],
+      "title": "Controller Reconcile & Enforcement Errors",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["fail2kube", "security", "kubernetes"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": {},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(fail2kube_active_bans, namespace)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": true,
+        "name": "namespace",
+        "query": {
+          "query": "label_values(fail2kube_active_bans, namespace)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(fail2kube_active_bans{namespace=~\"$namespace\"}, policy)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Policy",
+        "multi": true,
+        "name": "policy",
+        "query": {
+          "query": "label_values(fail2kube_active_bans{namespace=~\"$namespace\"}, policy)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Fail2Kube — Overview",
+  "uid": "fail2kube-overview",
+  "version": 1
+}
