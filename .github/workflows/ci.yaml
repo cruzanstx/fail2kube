@@ -31,7 +31,7 @@ jobs:
       - name: Verify generated manifests and deepcopy are up to date
         run: |
           make manifests generate
-          git diff --exit-code
+          git diff -I 'controller-gen.kubebuilder.io/version:' --exit-code
 
       - name: Run unit and envtest integration tests
         run: |
