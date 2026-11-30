@@ -1,5 +1,5 @@
-# Build the manager binary
-FROM golang:1.24 AS builder
+# Build the manager binary natively on the build host and cross-compile for TARGETOS/TARGETARCH
+FROM --platform=$BUILDPLATFORM golang:1.24 AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
