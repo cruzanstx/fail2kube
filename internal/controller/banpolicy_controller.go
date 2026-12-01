@@ -10,6 +10,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -17,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -110,18 +113,42 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		r.deletePolicyMetrics(policy.Namespace, policy.Name)
 		if controllerutil.ContainsFinalizer(&policy, banPolicyFinalizer) {
-			controllerutil.RemoveFinalizer(&policy, banPolicyFinalizer)
-			if err := r.Update(ctx, &policy); err != nil {
-				return ctrl.Result{}, err
+			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var latest v1alpha1.BanPolicy
+				if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				if !controllerutil.ContainsFinalizer(&latest, banPolicyFinalizer) {
+					return nil
+				}
+				controllerutil.RemoveFinalizer(&latest, banPolicyFinalizer)
+				return r.Update(ctx, &latest)
+			}); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{Requeue: true}, nil
+				}
+				return ctrl.Result{}, client.IgnoreNotFound(err)
 			}
 		}
 		return ctrl.Result{}, nil
 	}
 
 	if !controllerutil.ContainsFinalizer(&policy, banPolicyFinalizer) {
-		controllerutil.AddFinalizer(&policy, banPolicyFinalizer)
-		if err := r.Update(ctx, &policy); err != nil {
-			return ctrl.Result{}, err
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var latest v1alpha1.BanPolicy
+			if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+				return err
+			}
+			if !latest.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(&latest, banPolicyFinalizer) {
+				return nil
+			}
+			controllerutil.AddFinalizer(&latest, banPolicyFinalizer)
+			return r.Update(ctx, &latest)
+		}); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
@@ -202,64 +229,83 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Detect conflicting NetworkPolicies when enforcing via NetworkPolicy mode.
 	prevConflicts := policy.Status.ConflictingPolicies
+	var desiredConflicts []string
+	var conflictCond metav1.Condition
 	if policy.Spec.Enforcement.Mode == v1alpha1.EnforcementNetworkPolicy {
 		conflicts, err := enforcer.DetectNetworkPolicyConflicts(ctx, r.Client, &policy)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		policy.Status.ConflictingPolicies = conflicts
 		metrics.NetworkPolicyConflicts.WithLabelValues(policy.Namespace, policy.Name).Set(float64(len(conflicts)))
 
 		if len(conflicts) > 0 {
+			desiredConflicts = conflicts
 			msg := fmt.Sprintf("Overlapping allow-all NetworkPolicies may override bans: %s", strings.Join(conflicts, ", "))
-			meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			conflictCond = metav1.Condition{
 				Type:               "NetworkPolicyConflict",
 				Status:             metav1.ConditionTrue,
 				ObservedGeneration: policy.Generation,
 				Reason:             "ConflictingNetworkPolicies",
 				Message:            msg,
-			})
+			}
 			if !slices.Equal(prevConflicts, conflicts) {
 				r.emitEventf(&policy, corev1.EventTypeWarning, "NetworkPolicyConflict", "%s", msg)
 			}
 		} else {
-			policy.Status.ConflictingPolicies = nil
-			meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+			conflictCond = metav1.Condition{
 				Type:               "NetworkPolicyConflict",
 				Status:             metav1.ConditionFalse,
 				ObservedGeneration: policy.Generation,
 				Reason:             "NoConflicts",
 				Message:            "No conflicting NetworkPolicies detected",
-			})
+			}
 		}
 	} else {
-		policy.Status.ConflictingPolicies = nil
 		metrics.NetworkPolicyConflicts.WithLabelValues(policy.Namespace, policy.Name).Set(0)
-		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		conflictCond = metav1.Condition{
 			Type:               "NetworkPolicyConflict",
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: policy.Generation,
 			Reason:             "NotApplicable",
 			Message:            fmt.Sprintf("Conflict detection applies only to NetworkPolicy mode (current mode: %s)", policy.Spec.Enforcement.Mode),
-		})
+		}
 	}
 
 	metrics.WatchedPods.WithLabelValues(policy.Namespace, policy.Name).Set(float64(watchedCount))
 	metrics.ActiveBans.WithLabelValues(policy.Namespace, policy.Name).Set(float64(activeBans))
 
-	policy.Status.ObservedGeneration = policy.Generation
-	policy.Status.WatchedPods = watchedCount
-	policy.Status.ActiveBans = activeBans
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+	readyCond := metav1.Condition{
 		Type:               "Ready",
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: policy.Generation,
 		Reason:             "Watching",
 		Message:            fmt.Sprintf("Watching %d pod(s)", watchedCount),
-	})
+	}
 
-	if err := r.Status().Update(ctx, &policy); err != nil {
-		return ctrl.Result{}, err
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var latest v1alpha1.BanPolicy
+		if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+			return err
+		}
+		if latest.Generation != policy.Generation {
+			return nil
+		}
+		before := latest.Status.DeepCopy()
+		latest.Status.ConflictingPolicies = desiredConflicts
+		latest.Status.ObservedGeneration = latest.Generation
+		latest.Status.WatchedPods = watchedCount
+		latest.Status.ActiveBans = activeBans
+		meta.SetStatusCondition(&latest.Status.Conditions, conflictCond)
+		meta.SetStatusCondition(&latest.Status.Conditions, readyCond)
+		if apiequality.Semantic.DeepEqual(before, &latest.Status) {
+			return nil
+		}
+		return r.Status().Update(ctx, &latest)
+	}); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	return ctrl.Result{}, nil
 }
@@ -355,16 +401,30 @@ func (r *BanPolicyReconciler) deletePolicyMetrics(namespace, name string) {
 
 func (r *BanPolicyReconciler) markInvalid(ctx context.Context, policy *v1alpha1.BanPolicy, reason, message string) {
 	metrics.WatchedPods.WithLabelValues(policy.Namespace, policy.Name).Set(0)
-	policy.Status.ObservedGeneration = policy.Generation
-	policy.Status.WatchedPods = 0
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: policy.Generation,
-		Reason:             reason,
-		Message:            message,
+	key := client.ObjectKeyFromObject(policy)
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var latest v1alpha1.BanPolicy
+		if err := r.Get(ctx, key, &latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if latest.Generation != policy.Generation {
+			return nil
+		}
+		before := latest.Status.DeepCopy()
+		latest.Status.ObservedGeneration = latest.Generation
+		latest.Status.WatchedPods = 0
+		meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+			Type:               "Ready",
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: latest.Generation,
+			Reason:             reason,
+			Message:            message,
+		})
+		if apiequality.Semantic.DeepEqual(before, &latest.Status) {
+			return nil
+		}
+		return r.Status().Update(ctx, &latest)
 	})
-	_ = r.Status().Update(ctx, policy)
 }
 
 func (r *BanPolicyReconciler) emitEventf(obj runtime.Object, eventtype, reason, messageFmt string, args ...any) {

@@ -1,5 +1,5 @@
 IMG ?= fail2kube:dev
-INSTALLER_IMG ?= $(if $(filter command line environment,$(origin IMG)),$(IMG),ghcr.io/cruzanstx/fail2kube:v0.1.0)
+INSTALLER_IMG ?= $(if $(filter command line environment,$(origin IMG)),$(IMG),ghcr.io/cruzanstx/fail2kube:v0.1.1)
 KIND_CLUSTER ?= fail2kube-dev
 CONTROLLER_GEN ?= $(shell command -v controller-gen 2>/dev/null || echo $(HOME)/go/bin/controller-gen)
 ENVTEST ?= $(shell command -v setup-envtest 2>/dev/null || echo $(HOME)/go/bin/setup-envtest)
@@ -9,7 +9,7 @@ ENVTEST ?= $(shell command -v setup-envtest 2>/dev/null || echo $(HOME)/go/bin/s
 all: build
 
 manifests:
-	$(CONTROLLER_GEN) rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) rbac:roleName=fail2kube-manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases
 
 generate:
 	$(CONTROLLER_GEN) object paths="./..."

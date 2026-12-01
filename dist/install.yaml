@@ -35,7 +35,7 @@ spec:
       type: boolean
     - jsonPath: .spec.expiresAt
       name: Expires
-      type: date
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -638,7 +638,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: ghcr.io/cruzanstx/fail2kube:v0.1.0
+          image: ghcr.io/cruzanstx/fail2kube:v0.1.1
           imagePullPolicy: IfNotPresent
           command:
             - /manager
@@ -691,7 +691,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: manager-role
+  name: fail2kube-manager-role
 rules:
 - apiGroups:
   - ""
@@ -821,7 +821,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: manager-role
+  name: fail2kube-manager-role
 subjects:
   - kind: ServiceAccount
     name: controller-manager
