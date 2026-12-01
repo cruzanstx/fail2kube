@@ -21,7 +21,7 @@ jobs:
       - name: Install controller-gen and setup-envtest
         run: |
           go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.17.2
-          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.20
 
       - name: Verify formatting and vet
         run: |
