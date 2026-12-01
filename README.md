@@ -87,7 +87,7 @@ helm upgrade --install fail2kube ./charts/fail2kube \
   --create-namespace
 ```
 
-Enable optional observability and Kubernetes 1.30+ `ValidatingAdmissionPolicy` resources via Helm values (see [`charts/fail2kube/values.yaml`](charts/fail2kube/values.yaml)):
+Enable optional observability and Kubernetes 1.30+ `ValidatingAdmissionPolicy` resources via Helm values (see [`charts/fail2kube/values.yaml`](charts/fail2kube/values.yaml); leave `admission.enabled=false` on clusters older than Kubernetes 1.30, such as Kubernetes 1.25):
 
 ```bash
 helm upgrade --install fail2kube oci://ghcr.io/cruzanstx/charts/fail2kube \
@@ -193,6 +193,8 @@ kubectl fail2kube unban 203.0.113.42 --policy ssh-jail -n production
 ---
 
 ## Admission Validation (Kubernetes 1.30+)
+
+> **Cluster Version Requirement:** `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`) requires **Kubernetes 1.30+**. Leave `admission.enabled: false` (the default) and skip `config/admission/` on older clusters such as Kubernetes 1.25; CRD-level CEL validation still applies automatically.
 
 In addition to CRD-level CEL validation, [`config/admission/`](config/admission/) provides native Kubernetes `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` manifests (`admissionregistration.k8s.io/v1`):
 
