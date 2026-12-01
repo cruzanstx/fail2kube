@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -75,9 +76,21 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					return ctrl.Result{}, err
 				}
 			}
-			controllerutil.RemoveFinalizer(&ban, bannedIPFinalizer)
-			if err := r.Update(ctx, &ban); err != nil {
-				return ctrl.Result{}, err
+			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var latest v1alpha1.BannedIP
+				if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				if !controllerutil.ContainsFinalizer(&latest, bannedIPFinalizer) {
+					return nil
+				}
+				controllerutil.RemoveFinalizer(&latest, bannedIPFinalizer)
+				return r.Update(ctx, &latest)
+			}); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{Requeue: true}, nil
+				}
+				return ctrl.Result{}, client.IgnoreNotFound(err)
 			}
 		}
 		return ctrl.Result{}, nil
@@ -89,11 +102,28 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if !controllerutil.ContainsFinalizer(&ban, bannedIPFinalizer) {
-		controllerutil.AddFinalizer(&ban, bannedIPFinalizer)
-		if err := r.Update(ctx, &ban); err != nil {
-			return ctrl.Result{}, err
+		added := false
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var latest v1alpha1.BannedIP
+			if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+				return err
+			}
+			if !latest.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(&latest, bannedIPFinalizer) {
+				return nil
+			}
+			controllerutil.AddFinalizer(&latest, bannedIPFinalizer)
+			if err := r.Update(ctx, &latest); err != nil {
+				return err
+			}
+			added = true
+			return nil
+		}); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
-		if ban.Spec.Source == "" || ban.Spec.Source == v1alpha1.BanSourceManual {
+		if added && (ban.Spec.Source == "" || ban.Spec.Source == v1alpha1.BanSourceManual) {
 			metrics.BansCreatedTotal.WithLabelValues(ban.Namespace, ban.Spec.PolicyName, v1alpha1.BanSourceManual).Inc()
 		}
 		return ctrl.Result{Requeue: true}, nil
@@ -113,39 +143,71 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if err := r.syncPolicyEnforcement(ctx, &policy, ""); err != nil {
-		r.setCondition(&ban, false, "SyncFailed", err.Error())
-		_ = r.Status().Update(ctx, &ban)
+		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var latest v1alpha1.BannedIP
+			if getErr := r.Get(ctx, req.NamespacedName, &latest); getErr != nil {
+				return client.IgnoreNotFound(getErr)
+			}
+			r.setCondition(&latest, false, "SyncFailed", err.Error())
+			return r.Status().Update(ctx, &latest)
+		})
 		return ctrl.Result{}, err
 	}
 
 	isDryRun := policy.Spec.Enforcement.Mode == v1alpha1.EnforcementDryRun
 	if isDryRun {
-		readyCond := meta.FindStatusCondition(ban.Status.Conditions, "Ready")
-		if ban.Status.Enforced || readyCond == nil || readyCond.Reason != "DryRun" {
-			ban.Status.Enforced = false
-			ban.Status.EnforcedAt = nil
-			r.setCondition(&ban, true, "DryRun", "Policy is in DryRun mode; no traffic blocked")
-			if err := r.Status().Update(ctx, &ban); err != nil {
-				return ctrl.Result{}, err
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var latest v1alpha1.BannedIP
+			if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+				return err
 			}
+			readyCond := meta.FindStatusCondition(latest.Status.Conditions, "Ready")
+			if !latest.Status.Enforced && readyCond != nil && readyCond.Reason == "DryRun" && readyCond.ObservedGeneration == latest.Generation {
+				return nil
+			}
+			latest.Status.Enforced = false
+			latest.Status.EnforcedAt = nil
+			r.setCondition(&latest, true, "DryRun", "Policy is in DryRun mode; no traffic blocked")
+			return r.Status().Update(ctx, &latest)
+		}); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	} else {
-		readyCond := meta.FindStatusCondition(ban.Status.Conditions, "Ready")
 		expectedMsg := fmt.Sprintf("Enforced via %s", policy.Spec.Enforcement.Mode)
-		if !ban.Status.Enforced || readyCond == nil || readyCond.Reason != "Enforced" || readyCond.Message != expectedMsg {
-			wasEnforced := ban.Status.Enforced
+		wasEnforced := false
+		updated := false
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var latest v1alpha1.BannedIP
+			if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
+				return err
+			}
+			readyCond := meta.FindStatusCondition(latest.Status.Conditions, "Ready")
+			if latest.Status.Enforced && readyCond != nil && readyCond.Reason == "Enforced" && readyCond.Message == expectedMsg && readyCond.ObservedGeneration == latest.Generation {
+				return nil
+			}
+			wasEnforced = latest.Status.Enforced
 			now := metav1.Now()
-			ban.Status.Enforced = true
-			if ban.Status.EnforcedAt == nil {
-				ban.Status.EnforcedAt = &now
+			latest.Status.Enforced = true
+			if latest.Status.EnforcedAt == nil {
+				latest.Status.EnforcedAt = &now
 			}
-			r.setCondition(&ban, true, "Enforced", expectedMsg)
-			if err := r.Status().Update(ctx, &ban); err != nil {
-				return ctrl.Result{}, err
+			r.setCondition(&latest, true, "Enforced", expectedMsg)
+			if err := r.Status().Update(ctx, &latest); err != nil {
+				return err
 			}
-			if !wasEnforced {
-				r.emitEventf(&ban, corev1.EventTypeNormal, "BanApplied", "Enforced ban for %s via %s", ban.Spec.IP, policy.Spec.Enforcement.Mode)
+			updated = true
+			return nil
+		}); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
 			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if updated && !wasEnforced {
+			r.emitEventf(&ban, corev1.EventTypeNormal, "BanApplied", "Enforced ban for %s via %s", ban.Spec.IP, policy.Spec.Enforcement.Mode)
 		}
 	}
 

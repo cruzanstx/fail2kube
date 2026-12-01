@@ -66,6 +66,8 @@ metrics:
     additionalLabels: {}
 
 admission:
+  # ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) requires Kubernetes 1.30+.
+  # Leave false on older clusters (e.g., Kubernetes 1.25).
   enabled: false
 
 nodeSelector: {}
