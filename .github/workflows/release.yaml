@@ -16,10 +16,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: "1.24"
           cache: true
@@ -44,7 +44,7 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -83,12 +83,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: "1.24"
           cache: true
@@ -103,14 +104,21 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
 
-          # Cross-compile kubectl-fail2kube binaries
+          # Cross-compile kubectl-fail2kube binaries and Krew-compatible archives
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
+            BIN_PATH="release-assets/kubectl-fail2kube-${GOOS}-${GOARCH}"
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
               go build -trimpath -ldflags="-s -w" \
-              -o "release-assets/kubectl-fail2kube-${GOOS}-${GOARCH}" \
+              -o "${BIN_PATH}" \
               ./cmd/kubectl-fail2kube
+
+            STAGE_DIR="$(mktemp -d)"
+            cp "${BIN_PATH}" "${STAGE_DIR}/kubectl-fail2kube"
+            cp LICENSE "${STAGE_DIR}/LICENSE"
+            tar -czf "release-assets/kubectl-fail2kube-${GOOS}-${GOARCH}.tar.gz" -C "${STAGE_DIR}" kubectl-fail2kube LICENSE
+            rm -rf "${STAGE_DIR}"
           done
 
           # Package Helm chart with release version
@@ -127,6 +135,15 @@ jobs:
 
           # Generate SHA256 checksums
           (cd release-assets && sha256sum * > checksums.txt)
+
+      - name: Push Helm chart to GHCR OCI registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GHCR_TOKEN}" | helm registry login ghcr.io -u "${GHCR_USER}" --password-stdin
+          helm push release-assets/fail2kube-*.tgz oci://ghcr.io/cruzanstx/charts
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

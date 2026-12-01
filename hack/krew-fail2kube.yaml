@@ -1,0 +1,64 @@
+# Krew plugin manifest template for kubectl-fail2kube.
+# Before submitting to krew-index or installing locally via `kubectl krew install --manifest=...`,
+# replace `v0.2.0` and each `sha256` with the release tag and values from `checksums.txt`.
+apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: fail2kube
+spec:
+  version: v0.2.0
+  homepage: https://github.com/cruzanstx/fail2kube
+  shortDescription: Manage fail2kube BanPolicies and IP bans from kubectl
+  description: |
+    kubectl-fail2kube is a Fail2Ban-style CLI plugin for the fail2kube Kubernetes
+    operator. Inspect BanPolicy jails and active bans, list active BannedIP
+    resources across namespaces, and manually ban or unban IPs and CIDRs.
+  platforms:
+    - selector:
+        matchLabels:
+          os: linux
+          arch: amd64
+      uri: https://github.com/cruzanstx/fail2kube/releases/download/v0.2.0/kubectl-fail2kube-linux-amd64.tar.gz
+      sha256: REPLACE_WITH_LINUX_AMD64_SHA256
+      bin: kubectl-fail2kube
+      files:
+        - from: kubectl-fail2kube
+          to: .
+        - from: LICENSE
+          to: .
+    - selector:
+        matchLabels:
+          os: linux
+          arch: arm64
+      uri: https://github.com/cruzanstx/fail2kube/releases/download/v0.2.0/kubectl-fail2kube-linux-arm64.tar.gz
+      sha256: REPLACE_WITH_LINUX_ARM64_SHA256
+      bin: kubectl-fail2kube
+      files:
+        - from: kubectl-fail2kube
+          to: .
+        - from: LICENSE
+          to: .
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: amd64
+      uri: https://github.com/cruzanstx/fail2kube/releases/download/v0.2.0/kubectl-fail2kube-darwin-amd64.tar.gz
+      sha256: REPLACE_WITH_DARWIN_AMD64_SHA256
+      bin: kubectl-fail2kube
+      files:
+        - from: kubectl-fail2kube
+          to: .
+        - from: LICENSE
+          to: .
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: arm64
+      uri: https://github.com/cruzanstx/fail2kube/releases/download/v0.2.0/kubectl-fail2kube-darwin-arm64.tar.gz
+      sha256: REPLACE_WITH_DARWIN_ARM64_SHA256
+      bin: kubectl-fail2kube
+      files:
+        - from: kubectl-fail2kube
+          to: .
+        - from: LICENSE
+          to: .
