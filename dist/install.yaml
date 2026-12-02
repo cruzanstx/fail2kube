@@ -638,7 +638,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: ghcr.io/cruzanstx/fail2kube:v0.1.1
+          image: ghcr.io/cruzanstx/fail2kube:v0.1.2
           imagePullPolicy: IfNotPresent
           command:
             - /manager
