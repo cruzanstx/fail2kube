@@ -106,8 +106,8 @@ func TestExtractorPresets(t *testing.T) {
 	if _, err := ResolvePreset("does-not-exist"); err == nil {
 		t.Fatal("expected error for unknown preset")
 	}
-	if len(PresetNames()) != 5 {
-		t.Fatalf("expected 5 built-in presets, got %v", PresetNames())
+	if len(PresetNames()) != 14 {
+		t.Fatalf("expected 14 built-in presets, got %v", PresetNames())
 	}
 }
 
