@@ -5,6 +5,7 @@ type: application
 version: 0.2.0
 appVersion: "0.2.0"
 home: https://github.com/cruzanstx/fail2kube
+icon: https://raw.githubusercontent.com/cruzanstx/fail2kube/main/docs/assets/logo.png
 sources:
   - https://github.com/cruzanstx/fail2kube
 keywords:

@@ -1,4 +1,19 @@
-# fail2kube
+<p align="center">
+  <img src="docs/assets/logo.png" alt="fail2kube logo" width="160" />
+</p>
+
+<h1 align="center">fail2kube</h1>
+
+<p align="center">
+  <strong>Kubernetes-native Fail2Ban operator with zero external dependencies</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/cruzanstx/fail2kube/actions/workflows/ci.yaml"><img src="https://github.com/cruzanstx/fail2kube/actions/workflows/ci.yaml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/cruzanstx/fail2kube/releases/latest"><img src="https://img.shields.io/github/v/release/cruzanstx/fail2kube?sort=semver" alt="Latest Release" /></a>
+  <a href="https://github.com/cruzanstx/fail2kube/blob/main/LICENSE"><img src="https://img.shields.io/github/license/cruzanstx/fail2kube" alt="License" /></a>
+  <img src="https://img.shields.io/badge/go-1.24+-00ADD8?logo=go&logoColor=white" alt="Go 1.24+" />
+</p>
 
 A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtime`. It watches pod logs via the Kubernetes API, detects brute-force or abusive clients using Fail2Ban's core concepts, and enforces IP bans using **built-in Kubernetes resources** (`NetworkPolicy`, `Ingress`) as well as optional dynamic **`GatewayPolicy`** (Envoy Gateway / Cilium) and **`AdminNetworkPolicy`** backends — all with **zero third-party Go module dependencies**.
 
@@ -26,27 +41,83 @@ A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtim
 
 ## Architecture
 
-```text
-  Matching Running Pods (all containers or spec.detection.containerName)
-         │  client-go GetLogs(Follow: true, Timestamps: true)
-         ▼
-  BanPolicyReconciler ──▶ PodTailer (Multi-container fan-out + Restart dedup
-         │                           + Extractor + GeoEvaluator + SlidingWindow)
-         │  ├── Cross-Jail RecidiveTracker (watches BannedIP across jails)
-         │  └── Conflict Detector (watches overlapping NetworkPolicies)
-         │                        │  threshold breached (and not allowlisted)
-         │                        ▼
-         │                  BannedIP CR (TTL or permanent)
-         │                        │
-         │                        ▼
-         │                BannedIPReconciler (finalizer + TTL requeue)
-         │                  ├── Async Notifier (generic / Discord / Slack / ntfy / Pushover)
-         │                  └── Enforcer.Sync / Cleanup
-         │                        ├── DryRun (log/observe only)
-         │                        ├── NetworkPolicy (dual-stack 0.0.0.0/0 & ::/0 ipBlock.except)
-         │                        ├── IngressPolicy (built-in Ingress denylist annotation)
-         │                        ├── GatewayPolicy (Envoy Gateway SecurityPolicy / Cilium CNP & CCNP)
-         │                        └── AdminNetworkPolicy (cluster-scoped explicit Deny)
+```mermaid
+flowchart TB
+    subgraph Workloads["Cluster Workloads"]
+        Pods["Matching Running Pods<br/>(all containers or containerName)"]
+        OtherNP["Other Namespace NetworkPolicies"]
+    end
+
+    subgraph Operator["fail2kube-controller-manager"]
+        BPR["BanPolicyReconciler"]
+        Tailer["PodTailer<br/>(Multi-container fan-out + Restart dedup)"]
+        Extract["Extractor + GeoEvaluator<br/>(14 Presets / Regex / JSON / MMDB)"]
+        Window["SlidingWindow + Allowlist<br/>(maxRetry / findTime / increment)"]
+        Recidive["Cross-Jail RecidiveTracker<br/>(aggregates BannedIP across jails)"]
+        Conflict["NetworkPolicyConflict Detector"]
+        BIPR["BannedIPReconciler<br/>(Finalizer + TTL Requeue)"]
+        Notify["Async Notifier Dispatcher<br/>(Generic / Discord / Slack / ntfy / Pushover)"]
+    end
+
+    subgraph API["Kubernetes API State"]
+        BIP[("BannedIP CRs<br/>(TTL or Permanent)")]
+        Metrics["Prometheus /metrics<br/>(11 fail2kube_* metrics)"]
+    end
+
+    subgraph Enforcers["Enforcement Backends"]
+        Dry["DryRun<br/>(Observe only)"]
+        NP["NetworkPolicy<br/>(Dual-stack ipBlock.except)"]
+        Ing["IngressPolicy<br/>(Denylist annotation)"]
+        GW["GatewayPolicy<br/>(Envoy SecurityPolicy / Cilium)"]
+        ANP["AdminNetworkPolicy<br/>(Cluster-scoped explicit Deny)"]
+    end
+
+    Pods -- "GetLogs (Follow + Timestamps)" --> Tailer
+    BPR --> Tailer
+    BPR --> Recidive
+    OtherNP -. "Live watch" .-> Conflict
+    BPR --> Conflict
+    Tailer --> Extract --> Window
+    Window -- "Threshold breached / 1-strike Geo" --> BIP
+    Recidive -- "Cross-jail repeat offender" --> BIP
+    BIP --> BIPR
+    BIP -. "Watch" .-> Recidive
+    BIPR --> Notify
+    BIPR --> Dry
+    BIPR --> NP
+    BIPR --> Ing
+    BIPR --> GW
+    BIPR --> ANP
+    BPR -.-> Metrics
+    BIPR -.-> Metrics
+```
+
+### Ban & Recidive Lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Attacker as Client / Attacker
+    participant Pod as App / Ingress Pod
+    participant Tailer as PodTailer + GeoEvaluator
+    participant API as Kubernetes API (BannedIP)
+    participant Reconciler as BannedIPReconciler
+    participant Enforcer as CNI / Ingress / Gateway
+    participant Webhook as Discord / Slack / ntfy
+
+    Attacker->>Pod: Repeated auth failures (or 1-strike denied country)
+    Pod-->>Tailer: Streamed log line (RFC3339Nano timestamp)
+    Tailer->>Tailer: Deduplicate, match preset/regex, check allowlist & GeoIP
+    Tailer->>API: Create BannedIP CR (source=detected, offenseCount=1, expiresAt)
+    API-->>Reconciler: Reconcile BannedIP
+    Reconciler->>Enforcer: Sync deny rule (NetworkPolicy / Ingress / Gateway / ANP)
+    Reconciler-->>Webhook: Async EventBan notification
+    Attacker--xEnforcer: Subsequent traffic dropped at L4/L7
+    Note over Reconciler,API: Ban TTL expires (unless permanent manual ban)
+    Reconciler->>API: Delete expired BannedIP
+    Reconciler->>Enforcer: Cleanup rule (auto-delete at 0 active bans)
+    Reconciler-->>Webhook: Async EventUnban notification
+    Note over Tailer,API: Repeat offense within recidiveWindow -> offenseCount=2 (banDuration * multiplier)<br/>or Cross-Jail RecidiveTracker -> cluster-wide AdminNetworkPolicy ban
 ```
 
 ---
