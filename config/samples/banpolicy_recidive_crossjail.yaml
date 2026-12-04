@@ -1,0 +1,34 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: cluster-recidive
+  namespace: default
+spec:
+  # Selector targets the pods protected by this recidive policy's enforcement backend.
+  # No pod logs are tailed when detection.recidive.enabled is true.
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: edge-ingress
+  detection:
+    recidive:
+      enabled: true
+      # Track repeat offenders across multiple source jails (same-namespace name or "namespace/name").
+      # Omit sourcePolicies to watch all BanPolicies in the same namespace.
+      sourcePolicies:
+        - sshd-jail
+        - traefik-geofence
+        - auth/keycloak-alerts
+      # Ignore operator-created manual bans (default: true).
+      ignoreManualBans: true
+  threshold:
+    # Escalate to a 7-day ban when an IP is banned 3 times across source jails within 24h.
+    maxRetry: 3
+    findTime: 24h
+    banDuration: 168h
+  enforcement:
+    mode: AdminNetworkPolicy
+    adminNetworkPolicyPriority: 40
+  allowlist:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  maxActiveBans: 500

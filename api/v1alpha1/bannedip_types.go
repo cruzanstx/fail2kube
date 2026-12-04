@@ -9,6 +9,8 @@ const (
 	BanSourceDetected = "detected"
 	// BanSourceManual indicates the BannedIP was created manually by an operator or user.
 	BanSourceManual = "manual"
+	// BanSourceRecidive indicates the BannedIP was created by a cross-jail recidive BanPolicy.
+	BanSourceRecidive = "recidive"
 )
 
 // BannedIPSpec defines an active or permanent IP ban associated with a BanPolicy.
@@ -37,11 +39,16 @@ type BannedIPSpec struct {
 	// +optional
 	OffenseCount int32 `json:"offenseCount,omitempty"`
 
-	// Source indicates whether this ban was created automatically ("detected") or manually ("manual").
-	// +kubebuilder:validation:Enum=detected;manual
+	// Source indicates whether this ban was created automatically ("detected"), manually ("manual"),
+	// or by a cross-jail recidive policy ("recidive").
+	// +kubebuilder:validation:Enum=detected;manual;recidive
 	// +kubebuilder:default=manual
 	// +optional
 	Source string `json:"source,omitempty"`
+
+	// Country optionally records the ISO-3166 alpha-2 country code resolved for the banned IP.
+	// +optional
+	Country string `json:"country,omitempty"`
 }
 
 // BannedIPStatus reports whether the ban has been applied to the enforcement backend.

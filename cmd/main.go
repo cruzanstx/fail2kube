@@ -18,6 +18,7 @@ import (
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
 	// Register Prometheus metrics on controller-runtime's registry.
 	_ "github.com/cruzanstx/fail2kube/internal/metrics"
+	"github.com/cruzanstx/fail2kube/internal/notifier"
 )
 
 var (
@@ -85,6 +86,12 @@ func main() {
 		},
 	}
 
+	dispatcher := notifier.NewDispatcher(mgr.GetClient())
+	if err := mgr.Add(dispatcher); err != nil {
+		setupLog.Error(err, "unable to add notification dispatcher to manager")
+		os.Exit(1)
+	}
+
 	// Register BannedIPReconciler FIRST so the .spec.policyName cache field index
 	// is installed before BanPolicyReconciler starts querying it.
 	if err := (&controller.BannedIPReconciler{
@@ -92,6 +99,7 @@ func main() {
 		Scheme:    mgr.GetScheme(),
 		Recorder:  mgr.GetEventRecorderFor("bannedip-controller"),
 		Enforcers: enforcers,
+		Notifier:  dispatcher,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BannedIP")
 		os.Exit(1)
@@ -103,6 +111,7 @@ func main() {
 		KubeClient: kubeClient,
 		Recorder:   mgr.GetEventRecorderFor("banpolicy-controller"),
 		Enforcers:  enforcers,
+		Notifier:   dispatcher,
 		RootCtx:    signalCtx,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BanPolicy")

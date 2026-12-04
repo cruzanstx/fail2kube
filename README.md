@@ -9,11 +9,14 @@ A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtim
 | Traditional Fail2Ban | `fail2kube` |
 | :--- | :--- |
 | Jail (`[sshd]`, `[nginx-http-auth]`) | `BanPolicy` (`bp`) Custom Resource |
-| `filter.d/*.conf` (`failregex`) | `spec.detection.pattern`, `patterns`, or built-in `preset` (`sshd`, `nginx-http-auth`, `http-401`, `http-404-scan`, `postgres-auth`) |
+| `filter.d/*.conf` (`failregex`) | `spec.detection.pattern`, `patterns`, or built-in `preset` (14 presets: `envoy-401`, `gitea`, `home-assistant`, `http-401`, `http-404-scan`, `jellyfin`, `keycloak`, `nginx-botsearch`, `nginx-http-auth`, `postgres-auth`, `sshd`, `traefik-auth`, `vaultwarden`, `wordpress`) |
 | `ignoreregex` | `spec.detection.ignorePatterns` |
 | `ignoreip` | `spec.allowlist` (IPs and CIDRs) |
 | `maxretry` / `findtime` / `bantime` | `spec.threshold.maxRetry`, `findTime`, `banDuration` |
-| `bantime.increment` / `[recidive]` | `spec.threshold.increment` (`multiplier`, `maxBanDuration`, `recidiveWindow`) |
+| `bantime.increment` | `spec.threshold.increment` (`multiplier`, `maxBanDuration`, `recidiveWindow`) |
+| `[recidive]` (cross-jail escalation) | `spec.detection.recidive` (`enabled`, `sourcePolicies`, `excludePolicies`, `ignoreManualBans`) |
+| Reactive geofencing | `spec.detection.geo` (`countryField`, `countryRegex`, `mmdbPath`, `denyCountries`, `allowCountries`, `instantBan`, `banDurationMultiplier`) |
+| `action.d` notifications / webhooks | `spec.notifications[]` (`generic`, `discord`, `slack`, `ntfy`, `pushover` + `secretRef`) |
 | `bantime = -1` / `fail2ban-client set <jail> banip <ip>` | `kubectl fail2kube ban <ip> --policy <jail>` (or `BannedIP` with `spec.expiresAt` omitted) |
 | `fail2ban-client status [jail]` | `kubectl fail2kube status [policy-name]` |
 | `action.d` (`iptables` / `nftables`) | `NetworkPolicy`, `IngressPolicy`, `GatewayPolicy`, or `AdminNetworkPolicy` |
@@ -63,6 +66,10 @@ A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtim
 - **Multi-Container Log Tailing & Restart Deduplication:** When `spec.detection.containerName` is omitted, `PodTailer` fans out concurrently across all containers in matching running pods. Per-container log watermarks and timestamp-based deduplication prevent duplicate log lines from double-counting across container restarts or stream reconnects.
 - **Live `NetworkPolicy` Conflict Detection:** Because Kubernetes `NetworkPolicy` rules are additive (union semantics), any other overlapping `NetworkPolicy` allowing `0.0.0.0/0`, `::/0`, or unrestricted `from: []` silently overrides `ipBlock.except`. The operator watches namespace `NetworkPolicy` objects live, populates `status.conflictingPolicies`, sets the `NetworkPolicyConflict` condition, emits a `Warning` Event, and exports `fail2kube_networkpolicy_conflicts`.
 - **Kubernetes 1.30+ Native Admission Validation:** Ships CRD CEL rules plus optional native `ValidatingAdmissionPolicy` manifests in [`config/admission/`](config/admission/) validating IPs/CIDRs, `maxActiveBans` bounds (`1..10000`), duration invariants, and `targetRef` requirements with zero webhook certificates to manage.
+- **14 Built-In Filter Presets:** Ready-to-use `spec.detection.preset` filters for `sshd`, `nginx-http-auth`, `nginx-botsearch`, `http-401`, `http-404-scan`, `postgres-auth`, `traefik-auth`, `envoy-401`, `wordpress`, `keycloak`, `gitea`, `vaultwarden`, `jellyfin`, and `home-assistant`.
+- **Reactive Geofencing (Zero-DB & Pure-Go MMDB):** `spec.detection.geo` resolves ISO-3166 country codes directly from JSON log fields (`countryField`, e.g. `cf_ipcountry`), log regexes (`countryRegex`), or a mounted MaxMind/DB-IP `.mmdb` file (`mmdbPath`, zero external Go dependencies). Supports `denyCountries`/`allowCountries`, `instantBan` (1-strike ban), `banDurationMultiplier`, and records the resolved country on `BannedIP.spec.country`.
+- **Async Webhook & Alert Notifications:** `spec.notifications` dispatches non-blocking `ban`, `unban`, and `maxBansReached` events to `generic`, `discord`, `slack`, `ntfy`, and `pushover` targets with Kubernetes `Secret` credential resolution (`secretRef.urlKey`, `tokenKey`, `userKey`).
+- **Cross-Jail Recidive:** `spec.detection.recidive.enabled: true` watches `BannedIP` events across multiple source jails (same-namespace or `namespace/policy` cross-namespace) without tailing pod logs, escalating repeat offenders to long-lived `source: recidive` bans while preventing self-triggering loops.
 - **Production Guardrails & Observability:** `maxActiveBans` blast-radius cap, `trustedProxyHops` right-to-left `X-Forwarded-For` parsing, JSON log `ipField` extraction, non-root distroless container, least-privilege RBAC, and ready-to-use Prometheus `ServiceMonitor`, `PrometheusRule`, and Grafana dashboard in [`config/monitoring/`](config/monitoring/).
 
 ---
@@ -229,13 +236,16 @@ Metrics are exposed on `:8080/metrics` (configurable via `--metrics-bind-address
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
 | `fail2kube_log_matches_total` | Counter | `namespace`, `policy` | Pod log lines matching a `BanPolicy` filter |
-| `fail2kube_bans_created_total` | Counter | `namespace`, `policy`, `source` | Bans created (`source="detected"` or `"manual"`) |
+| `fail2kube_bans_created_total` | Counter | `namespace`, `policy`, `source` | Bans created (`source="detected"`, `"manual"`, or `"recidive"`) |
 | `fail2kube_bans_escalated_total` | Counter | `namespace`, `policy` | Bans whose duration was escalated via `increment` |
 | `fail2kube_bans_expired_total` | Counter | `namespace`, `policy` | Bans automatically removed upon TTL expiration |
 | `fail2kube_max_bans_rejected_total` | Counter | `namespace`, `policy` | Ban attempts skipped because `maxActiveBans` was reached |
 | `fail2kube_active_bans` | Gauge | `namespace`, `policy` | Current active `BannedIP` count for a `BanPolicy` |
 | `fail2kube_watched_pods` | Gauge | `namespace`, `policy` | Current number of running pods being tailed |
 | `fail2kube_networkpolicy_conflicts` | Gauge | `namespace`, `policy` | Current count of conflicting allow-all `NetworkPolicy` resources |
+| `fail2kube_geo_matches_total` | Counter | `namespace`, `policy`, `country` | Log matches triggering a geofencing country rule |
+| `fail2kube_recidive_triggers_total` | Counter | `namespace`, `policy` | Cross-jail recidive escalations triggered |
+| `fail2kube_notifications_sent_total` | Counter | `namespace`, `policy`, `provider`, `event`, `status` | Outbound notification deliveries (`status="success"` or `"error"`) |
 
 ---
 
@@ -249,6 +259,9 @@ Sample policies are provided in `config/samples/`:
 - [`banpolicy_ingress.yaml`](config/samples/banpolicy_ingress.yaml) — Built-in `networking.k8s.io/v1` `IngressPolicy` L7 enforcement with `trustedProxyHops`.
 - [`banpolicy_gateway.yaml`](config/samples/banpolicy_gateway.yaml) — `GatewayPolicy` enforcement targeting Envoy Gateway `SecurityPolicy` (also supports Cilium `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy`).
 - [`banpolicy_admin_networkpolicy.yaml`](config/samples/banpolicy_admin_networkpolicy.yaml) — Cluster-scoped `AdminNetworkPolicy` (`policy.networking.k8s.io/v1alpha1`) explicit `Deny` enforcement.
+- [`banpolicy_geofence.yaml`](config/samples/banpolicy_geofence.yaml) — Reactive geofencing (`countryField` / `.mmdb`, `denyCountries`, `instantBan`, `banDurationMultiplier`) with the `traefik-auth` preset.
+- [`banpolicy_notifications.yaml`](config/samples/banpolicy_notifications.yaml) — Multi-provider webhook alerting (`discord`, `ntfy`, `generic`) with Kubernetes `Secret` (`secretRef`) credentials.
+- [`banpolicy_recidive_crossjail.yaml`](config/samples/banpolicy_recidive_crossjail.yaml) — Cross-jail `recidive` policy aggregating repeat bans across multiple source policies into long-lived `AdminNetworkPolicy` bans.
 - [`bannedip_manual.yaml`](config/samples/bannedip_manual.yaml) — Manual permanent `BannedIP` (omit `spec.expiresAt`).
 
 ---

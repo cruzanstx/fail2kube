@@ -1,0 +1,41 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: traefik-geofence
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  detection:
+    preset: traefik-auth
+    geo:
+      # Zero-DB fast path: extract 2-letter ISO-3166 country code from JSON log field
+      # (e.g. Cloudflare CF-IPCountry forwarded into Traefik JSON access logs).
+      countryField: request_Cf-Ipcountry
+      # Optional fallback: local MaxMind GeoLite2-Country or DB-IP Lite .mmdb database
+      # mounted into the controller container.
+      # mmdbPath: /etc/fail2kube/GeoLite2-Country.mmdb
+      # Deny specific countries (or use allowCountries to restrict to an allowlist).
+      denyCountries:
+        - CN
+        - RU
+        - KP
+      # Trigger an immediate 1-strike ban for matched countries and scale ban duration by 4x.
+      instantBan: true
+      banDurationMultiplier: 4
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+    increment:
+      enabled: true
+      multiplier: 2
+      maxBanDuration: 24h
+      recidiveWindow: 24h
+  enforcement:
+    mode: NetworkPolicy
+  allowlist:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  maxActiveBans: 500

@@ -22,8 +22,125 @@ const (
 	DefaultAdminNetworkPolicyPriority int32 = 50
 )
 
+// GeoSpec configures reactive geofencing evaluation for matched log lines and client IPs.
+type GeoSpec struct {
+	// CountryField optionally specifies a JSON log key (or dot-separated path) carrying a
+	// 2-letter ISO-3166 country code (e.g. "cf_ipcountry", "country_code", "headers.cf-ipcountry").
+	// +optional
+	CountryField string `json:"countryField,omitempty"`
+
+	// CountryRegex optionally extracts a 2-letter country code from non-JSON log lines
+	// using a named capture group `(?P<country>...)`.
+	// +optional
+	CountryRegex string `json:"countryRegex,omitempty"`
+
+	// MMDBPath optionally specifies the path to a local MaxMind GeoLite2-Country or
+	// DB-IP Country Lite .mmdb file mounted in the controller container.
+	// +optional
+	MMDBPath string `json:"mmdbPath,omitempty"`
+
+	// DenyCountries lists ISO-3166 alpha-2 country codes (case-insensitive) that trigger a geo match.
+	// +optional
+	DenyCountries []string `json:"denyCountries,omitempty"`
+
+	// AllowCountries lists ISO-3166 alpha-2 country codes (case-insensitive) permitted without
+	// triggering a geo match. When non-empty, any resolved country not in AllowCountries triggers a match.
+	// +optional
+	AllowCountries []string `json:"allowCountries,omitempty"`
+
+	// InstantBan triggers an immediate 1-strike ban when a geo match occurs.
+	// +optional
+	InstantBan bool `json:"instantBan,omitempty"`
+
+	// BanDurationMultiplier scales the ban duration when a geo match occurs.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=1
+	// +optional
+	BanDurationMultiplier int32 `json:"banDurationMultiplier,omitempty"`
+}
+
+// RecidiveSpec configures cross-jail recidive mode, watching BannedIP events from source
+// BanPolicies instead of tailing pod logs.
+type RecidiveSpec struct {
+	// Enabled activates cross-jail recidive mode for this BanPolicy.
+	Enabled bool `json:"enabled"`
+
+	// SourcePolicies optionally restricts tracking to specific policies ("policyName" in the
+	// same namespace or "namespace/policyName" for cross-namespace policies). When empty, all
+	// policies in the same namespace except self and ExcludePolicies are tracked.
+	// +optional
+	SourcePolicies []string `json:"sourcePolicies,omitempty"`
+
+	// ExcludePolicies optionally excludes specific policies ("policyName" or "namespace/policyName").
+	// +optional
+	ExcludePolicies []string `json:"excludePolicies,omitempty"`
+
+	// IgnoreManualBans skips BannedIP objects with source=="manual" when true.
+	// +kubebuilder:default=true
+	// +optional
+	IgnoreManualBans *bool `json:"ignoreManualBans,omitempty"`
+}
+
+// NotificationSecretRef references a Kubernetes Secret containing sensitive notification credentials.
+type NotificationSecretRef struct {
+	// Name is the name of the Kubernetes Secret.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Namespace optionally overrides the BanPolicy namespace when reading the Secret.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// URLKey is the Secret data key containing the webhook URL.
+	// +optional
+	URLKey string `json:"urlKey,omitempty"`
+
+	// TokenKey is the Secret data key containing an API or bearer token.
+	// +optional
+	TokenKey string `json:"tokenKey,omitempty"`
+
+	// UserKey is the Secret data key containing a user key (e.g. Pushover user key).
+	// +optional
+	UserKey string `json:"userKey,omitempty"`
+}
+
+// NotificationSpec configures an outbound webhook or notification target for a BanPolicy.
+type NotificationSpec struct {
+	// Name optionally identifies this notification target in logs and metrics.
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// Provider selects the notification payload format and delivery backend.
+	// +kubebuilder:validation:Enum=generic;discord;slack;ntfy;pushover
+	Provider string `json:"provider"`
+
+	// URL is the destination webhook URL (optional when provided via SecretRef.URLKey).
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// SecretRef optionally loads credentials (URL, token, user key) from a Kubernetes Secret.
+	// +optional
+	SecretRef *NotificationSecretRef `json:"secretRef,omitempty"`
+
+	// Events optionally filters which lifecycle events trigger this target.
+	// When omitted, all events ("ban", "unban", "maxBansReached") are delivered.
+	// +kubebuilder:validation:items:Enum=ban;unban;maxBansReached
+	// +optional
+	Events []string `json:"events,omitempty"`
+
+	// Headers optionally adds custom HTTP headers to outbound notification requests.
+	// +optional
+	Headers map[string]string `json:"headers,omitempty"`
+
+	// Timeout optionally overrides the per-request HTTP timeout (default "5s").
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Format=duration
+	// +optional
+	Timeout metav1.Duration `json:"timeout,omitempty"`
+}
+
 // DetectionSpec configures how pod logs are parsed to detect offending client IPs.
-// +kubebuilder:validation:XValidation:rule="(has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns) && size(self.patterns) > 0) || (has(self.preset) && size(self.preset) > 0)",message="at least one of detection.pattern, detection.patterns, or detection.preset must be set"
+// +kubebuilder:validation:XValidation:rule="(has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns) && size(self.patterns) > 0) || (has(self.preset) && size(self.preset) > 0) || (has(self.recidive) && self.recidive.enabled)",message="at least one of detection.pattern, detection.patterns, detection.preset, or detection.recidive.enabled must be set"
 type DetectionSpec struct {
 	// ContainerName optionally restricts log tailing to a single container.
 	// +optional
@@ -31,7 +148,7 @@ type DetectionSpec struct {
 
 	// Pattern is a Go-compatible regex matching a failed attempt (Fail2Ban failregex).
 	// Must contain a named capture group `(?P<ip>...)` unless IPField is set.
-	// Optional when Patterns or Preset is specified.
+	// Optional when Patterns, Preset, or Recidive is specified.
 	// +optional
 	Pattern string `json:"pattern,omitempty"`
 
@@ -47,7 +164,7 @@ type DetectionSpec struct {
 
 	// Preset selects a built-in Fail2Ban filter preset providing default failregex
 	// and ignoreregex patterns. Can be combined with custom Pattern/Patterns/IgnorePatterns.
-	// +kubebuilder:validation:Enum="";sshd;nginx-http-auth;http-401;http-404-scan;postgres-auth
+	// +kubebuilder:validation:Enum="";envoy-401;gitea;home-assistant;http-401;http-404-scan;jellyfin;keycloak;nginx-botsearch;nginx-http-auth;postgres-auth;sshd;traefik-auth;vaultwarden;wordpress
 	// +optional
 	Preset string `json:"preset,omitempty"`
 
@@ -62,6 +179,16 @@ type DetectionSpec struct {
 	// +kubebuilder:default=0
 	// +optional
 	TrustedProxyHops int32 `json:"trustedProxyHops,omitempty"`
+
+	// Geo optionally configures reactive geofencing (country extraction, MMDB lookup,
+	// instant-ban, and ban duration scaling) for matched log lines.
+	// +optional
+	Geo *GeoSpec `json:"geo,omitempty"`
+
+	// Recidive optionally configures cross-jail recidive mode, escalating repeat offenders
+	// banned across one or more source BanPolicies without tailing pod logs.
+	// +optional
+	Recidive *RecidiveSpec `json:"recidive,omitempty"`
 }
 
 // BanIncrementSpec configures Fail2Ban-style bantime.increment / recidive escalation
@@ -173,6 +300,10 @@ type BanPolicySpec struct {
 	// +kubebuilder:default=100
 	// +optional
 	MaxActiveBans int32 `json:"maxActiveBans,omitempty"`
+
+	// Notifications optionally configures webhook and alerting targets for ban lifecycle events.
+	// +optional
+	Notifications []NotificationSpec `json:"notifications,omitempty"`
 }
 
 // BanPolicyStatus reports the observed runtime state of a BanPolicy jail.

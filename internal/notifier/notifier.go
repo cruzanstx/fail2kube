@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/cruzanstx/fail2kube/internal/metrics"
 )
 
 // EventType identifies the kind of fail2kube lifecycle event being reported.
@@ -242,6 +244,13 @@ func (d *Dispatcher) worker(ctx context.Context) {
 					continue
 				}
 				if err := d.Send(ctx, item.event, target); err != nil {
+					metrics.NotificationsSentTotal.WithLabelValues(
+						item.event.Namespace,
+						item.event.PolicyName,
+						string(target.Provider),
+						string(item.event.Type),
+						"error",
+					).Inc()
 					logger.Error(err, "failed to deliver notification",
 						"target", target.Name,
 						"provider", target.Provider,
@@ -249,6 +258,14 @@ func (d *Dispatcher) worker(ctx context.Context) {
 						"namespace", item.event.Namespace,
 						"policy", item.event.PolicyName,
 					)
+				} else {
+					metrics.NotificationsSentTotal.WithLabelValues(
+						item.event.Namespace,
+						item.event.PolicyName,
+						string(target.Provider),
+						string(item.event.Type),
+						"success",
+					).Inc()
 				}
 			}
 		}

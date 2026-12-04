@@ -71,6 +71,51 @@ spec:
                     description: ContainerName optionally restricts log tailing to
                       a single container.
                     type: string
+                  geo:
+                    description: |-
+                      Geo optionally configures reactive geofencing (country extraction, MMDB lookup,
+                      instant-ban, and ban duration scaling) for matched log lines.
+                    properties:
+                      allowCountries:
+                        description: |-
+                          AllowCountries lists ISO-3166 alpha-2 country codes (case-insensitive) permitted without
+                          triggering a geo match. When non-empty, any resolved country not in AllowCountries triggers a match.
+                        items:
+                          type: string
+                        type: array
+                      banDurationMultiplier:
+                        default: 1
+                        description: BanDurationMultiplier scales the ban duration
+                          when a geo match occurs.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      countryField:
+                        description: |-
+                          CountryField optionally specifies a JSON log key (or dot-separated path) carrying a
+                          2-letter ISO-3166 country code (e.g. "cf_ipcountry", "country_code", "headers.cf-ipcountry").
+                        type: string
+                      countryRegex:
+                        description: |-
+                          CountryRegex optionally extracts a 2-letter country code from non-JSON log lines
+                          using a named capture group `(?P<country>...)`.
+                        type: string
+                      denyCountries:
+                        description: DenyCountries lists ISO-3166 alpha-2 country
+                          codes (case-insensitive) that trigger a geo match.
+                        items:
+                          type: string
+                        type: array
+                      instantBan:
+                        description: InstantBan triggers an immediate 1-strike ban
+                          when a geo match occurs.
+                        type: boolean
+                      mmdbPath:
+                        description: |-
+                          MMDBPath optionally specifies the path to a local MaxMind GeoLite2-Country or
+                          DB-IP Country Lite .mmdb file mounted in the controller container.
+                        type: string
+                    type: object
                   ignorePatterns:
                     description: |-
                       IgnorePatterns lists Go-compatible regexes (Fail2Ban ignoreregex); lines matching
@@ -87,7 +132,7 @@ spec:
                     description: |-
                       Pattern is a Go-compatible regex matching a failed attempt (Fail2Ban failregex).
                       Must contain a named capture group `(?P<ip>...)` unless IPField is set.
-                      Optional when Patterns or Preset is specified.
+                      Optional when Patterns, Preset, or Recidive is specified.
                     type: string
                   patterns:
                     description: |-
@@ -102,12 +147,52 @@ spec:
                       and ignoreregex patterns. Can be combined with custom Pattern/Patterns/IgnorePatterns.
                     enum:
                     - ""
-                    - sshd
-                    - nginx-http-auth
+                    - envoy-401
+                    - gitea
+                    - home-assistant
                     - http-401
                     - http-404-scan
+                    - jellyfin
+                    - keycloak
+                    - nginx-botsearch
+                    - nginx-http-auth
                     - postgres-auth
+                    - sshd
+                    - traefik-auth
+                    - vaultwarden
+                    - wordpress
                     type: string
+                  recidive:
+                    description: |-
+                      Recidive optionally configures cross-jail recidive mode, escalating repeat offenders
+                      banned across one or more source BanPolicies without tailing pod logs.
+                    properties:
+                      enabled:
+                        description: Enabled activates cross-jail recidive mode for
+                          this BanPolicy.
+                        type: boolean
+                      excludePolicies:
+                        description: ExcludePolicies optionally excludes specific
+                          policies ("policyName" or "namespace/policyName").
+                        items:
+                          type: string
+                        type: array
+                      ignoreManualBans:
+                        default: true
+                        description: IgnoreManualBans skips BannedIP objects with
+                          source=="manual" when true.
+                        type: boolean
+                      sourcePolicies:
+                        description: |-
+                          SourcePolicies optionally restricts tracking to specific policies ("policyName" in the
+                          same namespace or "namespace/policyName" for cross-namespace policies). When empty, all
+                          policies in the same namespace except self and ExcludePolicies are tracked.
+                        items:
+                          type: string
+                        type: array
+                    required:
+                    - enabled
+                    type: object
                   trustedProxyHops:
                     default: 0
                     description: |-
@@ -119,10 +204,10 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: at least one of detection.pattern, detection.patterns,
-                    or detection.preset must be set
+                    detection.preset, or detection.recidive.enabled must be set
                   rule: (has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns)
                     && size(self.patterns) > 0) || (has(self.preset) && size(self.preset)
-                    > 0)
+                    > 0) || (has(self.recidive) && self.recidive.enabled)
               enforcement:
                 description: EnforcementSpec selects how bans are enforced in Kubernetes.
                 properties:
@@ -225,6 +310,84 @@ spec:
                 format: int32
                 minimum: 1
                 type: integer
+              notifications:
+                description: Notifications optionally configures webhook and alerting
+                  targets for ban lifecycle events.
+                items:
+                  description: NotificationSpec configures an outbound webhook or
+                    notification target for a BanPolicy.
+                  properties:
+                    events:
+                      description: |-
+                        Events optionally filters which lifecycle events trigger this target.
+                        When omitted, all events ("ban", "unban", "maxBansReached") are delivered.
+                      items:
+                        enum:
+                        - ban
+                        - unban
+                        - maxBansReached
+                        type: string
+                      type: array
+                    headers:
+                      additionalProperties:
+                        type: string
+                      description: Headers optionally adds custom HTTP headers to
+                        outbound notification requests.
+                      type: object
+                    name:
+                      description: Name optionally identifies this notification target
+                        in logs and metrics.
+                      type: string
+                    provider:
+                      description: Provider selects the notification payload format
+                        and delivery backend.
+                      enum:
+                      - generic
+                      - discord
+                      - slack
+                      - ntfy
+                      - pushover
+                      type: string
+                    secretRef:
+                      description: SecretRef optionally loads credentials (URL, token,
+                        user key) from a Kubernetes Secret.
+                      properties:
+                        name:
+                          description: Name is the name of the Kubernetes Secret.
+                          minLength: 1
+                          type: string
+                        namespace:
+                          description: Namespace optionally overrides the BanPolicy
+                            namespace when reading the Secret.
+                          type: string
+                        tokenKey:
+                          description: TokenKey is the Secret data key containing
+                            an API or bearer token.
+                          type: string
+                        urlKey:
+                          description: URLKey is the Secret data key containing the
+                            webhook URL.
+                          type: string
+                        userKey:
+                          description: UserKey is the Secret data key containing a
+                            user key (e.g. Pushover user key).
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    timeout:
+                      description: Timeout optionally overrides the per-request HTTP
+                        timeout (default "5s").
+                      format: duration
+                      type: string
+                    url:
+                      description: URL is the destination webhook URL (optional when
+                        provided via SecretRef.URLKey).
+                      type: string
+                  required:
+                  - provider
+                  type: object
+                type: array
               selector:
                 description: Selector matches the pods whose logs will be watched.
                 properties:

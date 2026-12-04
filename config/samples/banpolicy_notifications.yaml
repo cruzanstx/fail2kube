@@ -1,0 +1,46 @@
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: keycloak-alerts
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: keycloak
+  detection:
+    preset: keycloak
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+  enforcement:
+    mode: NetworkPolicy
+  allowlist:
+    - 10.0.0.0/8
+  maxActiveBans: 200
+  notifications:
+    - name: security-discord
+      provider: discord
+      secretRef:
+        name: fail2kube-webhooks
+        urlKey: discord-url
+      events:
+        - ban
+        - maxBansReached
+      timeout: 5s
+    - name: oncall-ntfy
+      provider: ntfy
+      url: https://ntfy.example.com/fail2kube-alerts
+      secretRef:
+        name: fail2kube-webhooks
+        tokenKey: ntfy-token
+      events:
+        - ban
+        - unban
+        - maxBansReached
+    - name: siem-webhook
+      provider: generic
+      url: https://siem.internal/api/v1/fail2kube
+      headers:
+        X-Cluster: prod-us-east
+      timeout: 10s

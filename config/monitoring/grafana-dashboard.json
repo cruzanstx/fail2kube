@@ -331,6 +331,57 @@
       ],
       "title": "Controller Reconcile & Enforcement Errors",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "id": 11,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy, country) (rate(fail2kube_geo_matches_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "geo {{namespace}}/{{policy}} ({{country}})",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (namespace, policy) (rate(fail2kube_recidive_triggers_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "recidive {{namespace}}/{{policy}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Geofencing Matches & Cross-Jail Recidive Triggers",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "id": 12,
+      "targets": [
+        {
+          "expr": "sum by (provider, event, status) (rate(fail2kube_notifications_sent_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "{{provider}} {{event}} ({{status}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Outbound Notifications",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

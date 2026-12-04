@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -31,16 +33,26 @@ const (
 
 // PodTailer streams logs from pods matched by a BanPolicy and creates BannedIP CRs on threshold breaches.
 type PodTailer struct {
-	KubeClient kubernetes.Interface
-	Client     client.Client
-	Policy     *v1alpha1.BanPolicy
-	Extractor  *Extractor
-	Window     *SlidingWindow
-	Recorder   record.EventRecorder
+	KubeClient       kubernetes.Interface
+	Client           client.Client
+	Policy           *v1alpha1.BanPolicy
+	Extractor        *Extractor
+	Window           *SlidingWindow
+	Geo              *GeoEvaluator
+	Recorder         record.EventRecorder
+	OnMaxBansReached func(ip string, activeBans int)
 
 	// Optional test overrides for reconnect backoff.
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
+}
+
+// Close releases resources held by the PodTailer (such as an open MMDB reader).
+func (t *PodTailer) Close() error {
+	if t == nil || t.Geo == nil {
+		return nil
+	}
+	return t.Geo.Close()
 }
 
 // lineDeduper tracks the highest seen Kubernetes log timestamp for a single container
@@ -289,8 +301,28 @@ func (t *PodTailer) streamOnce(ctx context.Context, podName, containerName strin
 		}
 		metrics.LogMatchesTotal.WithLabelValues(t.Policy.Namespace, t.Policy.Name).Inc()
 
+		if t.Window.IsAllowlisted(ip) {
+			continue
+		}
+
+		geoDecision := GeoDecision{DurationMultiplier: 1}
+		if t.Geo != nil && t.Geo.Enabled() {
+			addr, _ := netip.ParseAddr(ip)
+			geoDecision = t.Geo.Evaluate(line, addr)
+			if geoDecision.Matched {
+				metrics.GeoMatchesTotal.WithLabelValues(t.Policy.Namespace, t.Policy.Name, geoDecision.Country).Inc()
+			}
+		}
+
+		if geoDecision.Matched && geoDecision.InstantBan {
+			if err := t.ensureBannedIPWithGeo(ctx, ip, 1, now, geoDecision); err != nil {
+				log.FromContext(ctx).Error(err, "failed to create geo instant BannedIP", "ip", ip, "country", geoDecision.Country)
+			}
+			continue
+		}
+
 		if triggered, count := t.Window.Record(ip, now); triggered {
-			if err := t.ensureBannedIP(ctx, ip, count, now); err != nil {
+			if err := t.ensureBannedIPWithGeo(ctx, ip, count, now, geoDecision); err != nil {
 				log.FromContext(ctx).Error(err, "failed to create BannedIP", "ip", ip)
 			}
 		}
@@ -298,7 +330,8 @@ func (t *PodTailer) streamOnce(ctx context.Context, podName, containerName strin
 	return true, scanner.Err()
 }
 
-func bannedIPResourceName(policyName, ip string) string {
+// BannedIPResourceName returns the deterministic BannedIP object name for a policy and IP/CIDR.
+func BannedIPResourceName(policyName, ip string) string {
 	sum := sha256.Sum256([]byte(policyName + ":" + ip))
 	suffix := hex.EncodeToString(sum[:6])
 	prefix := policyName
@@ -308,8 +341,16 @@ func bannedIPResourceName(policyName, ip string) string {
 	return fmt.Sprintf("%s-%s", prefix, suffix)
 }
 
+func bannedIPResourceName(policyName, ip string) string {
+	return BannedIPResourceName(policyName, ip)
+}
+
 func (t *PodTailer) ensureBannedIP(ctx context.Context, ip string, count int, now time.Time) error {
-	name := bannedIPResourceName(t.Policy.Name, ip)
+	return t.ensureBannedIPWithGeo(ctx, ip, count, now, GeoDecision{DurationMultiplier: 1})
+}
+
+func (t *PodTailer) ensureBannedIPWithGeo(ctx context.Context, ip string, count int, now time.Time, geo GeoDecision) error {
+	name := BannedIPResourceName(t.Policy.Name, ip)
 	key := types.NamespacedName{Name: name, Namespace: t.Policy.Namespace}
 
 	var current v1alpha1.BannedIP
@@ -345,6 +386,9 @@ func (t *PodTailer) ensureBannedIP(ctx context.Context, ip string, count int, no
 					t.Policy.Spec.MaxActiveBans,
 				)
 			}
+			if t.OnMaxBansReached != nil {
+				t.OnMaxBansReached(ip, int(activeCount))
+			}
 			return fmt.Errorf("maxActiveBans (%d) reached for policy %s", t.Policy.Spec.MaxActiveBans, t.Policy.Name)
 		}
 	}
@@ -355,8 +399,34 @@ func (t *PodTailer) ensureBannedIP(ctx context.Context, ip string, count int, no
 		t.Policy.Spec.Threshold.BanDuration.Duration,
 		t.Policy.Spec.Threshold.Increment,
 	)
+	if geo.Matched && geo.DurationMultiplier > 1 {
+		mult := int64(geo.DurationMultiplier)
+		var maxDur time.Duration
+		if inc := t.Policy.Spec.Threshold.Increment; inc != nil && inc.MaxBanDuration.Duration > 0 {
+			maxDur = inc.MaxBanDuration.Duration
+		}
+		if banDuration > time.Duration(math.MaxInt64/mult) {
+			if maxDur > 0 {
+				banDuration = maxDur
+			} else {
+				banDuration = time.Duration(math.MaxInt64)
+			}
+		} else {
+			banDuration *= time.Duration(mult)
+		}
+		if maxDur > 0 && banDuration > maxDur {
+			banDuration = maxDur
+		}
+	}
 	expiresAt := metav1.NewTime(now.Add(banDuration))
 	reason := fmt.Sprintf("%d matching log events within %s", count, t.Policy.Spec.Threshold.FindTime.Duration)
+	if geo.Matched {
+		if geo.InstantBan {
+			reason = fmt.Sprintf("geo instant-ban (%s)", geo.Country)
+		} else {
+			reason = fmt.Sprintf("%s (geo: %s)", reason, geo.Country)
+		}
+	}
 	if escalated {
 		reason = fmt.Sprintf("%s (offense #%d, escalated to %s)", reason, offenses, banDuration)
 	}
@@ -367,6 +437,9 @@ func (t *PodTailer) ensureBannedIP(ctx context.Context, ip string, count int, no
 			current.Spec.ExpiresAt = &expiresAt
 		}
 		current.Spec.Reason = reason
+		if geo.Country != "" {
+			current.Spec.Country = geo.Country
+		}
 		if offenses > current.Spec.OffenseCount {
 			current.Spec.OffenseCount = offenses
 		}
@@ -395,6 +468,7 @@ func (t *PodTailer) ensureBannedIP(ctx context.Context, ip string, count int, no
 			Reason:       reason,
 			OffenseCount: offenses,
 			Source:       v1alpha1.BanSourceDetected,
+			Country:      geo.Country,
 		},
 	}
 	if err := t.Client.Create(ctx, ban); err != nil {

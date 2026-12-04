@@ -64,6 +64,10 @@ spec:
             description: BannedIPSpec defines an active or permanent IP ban associated
               with a BanPolicy.
             properties:
+              country:
+                description: Country optionally records the ISO-3166 alpha-2 country
+                  code resolved for the banned IP.
+                type: string
               expiresAt:
                 description: |-
                   ExpiresAt is the UTC timestamp when this ban should be lifted.
@@ -93,11 +97,13 @@ spec:
                 type: string
               source:
                 default: manual
-                description: Source indicates whether this ban was created automatically
-                  ("detected") or manually ("manual").
+                description: |-
+                  Source indicates whether this ban was created automatically ("detected"), manually ("manual"),
+                  or by a cross-jail recidive policy ("recidive").
                 enum:
                 - detected
                 - manual
+                - recidive
                 type: string
             required:
             - ip

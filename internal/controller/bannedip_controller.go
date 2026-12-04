@@ -25,6 +25,7 @@ import (
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
 	"github.com/cruzanstx/fail2kube/internal/metrics"
+	"github.com/cruzanstx/fail2kube/internal/notifier"
 )
 
 const (
@@ -39,6 +40,7 @@ type BannedIPReconciler struct {
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
 	Enforcers map[v1alpha1.EnforcementMode]enforcer.Enforcer
+	Notifier  *notifier.Dispatcher
 }
 
 // +kubebuilder:rbac:groups=fail2kube.io,resources=bannedips,verbs=get;list;watch;create;update;patch;delete
@@ -51,6 +53,7 @@ type BannedIPReconciler struct {
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies;ciliumclusterwidenetworkpolicies,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=policy.networking.k8s.io,resources=adminnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 
 func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -76,6 +79,7 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					return ctrl.Result{}, err
 				}
 			}
+			removed := false
 			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var latest v1alpha1.BannedIP
 				if err := r.Get(ctx, req.NamespacedName, &latest); err != nil {
@@ -85,12 +89,19 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					return nil
 				}
 				controllerutil.RemoveFinalizer(&latest, bannedIPFinalizer)
-				return r.Update(ctx, &latest)
+				if err := r.Update(ctx, &latest); err != nil {
+					return err
+				}
+				removed = true
+				return nil
 			}); err != nil {
 				if apierrors.IsConflict(err) {
 					return ctrl.Result{Requeue: true}, nil
 				}
 				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			if removed && !policyMissing {
+				r.notifyBanEvent(&policy, &ban, notifier.EventUnban)
 			}
 		}
 		return ctrl.Result{}, nil
@@ -123,8 +134,11 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
-		if added && (ban.Spec.Source == "" || ban.Spec.Source == v1alpha1.BanSourceManual) {
-			metrics.BansCreatedTotal.WithLabelValues(ban.Namespace, ban.Spec.PolicyName, v1alpha1.BanSourceManual).Inc()
+		if added {
+			if ban.Spec.Source == "" || ban.Spec.Source == v1alpha1.BanSourceManual {
+				metrics.BansCreatedTotal.WithLabelValues(ban.Namespace, ban.Spec.PolicyName, v1alpha1.BanSourceManual).Inc()
+			}
+			r.notifyBanEvent(&policy, &ban, notifier.EventBan)
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
@@ -287,6 +301,67 @@ func (r *BannedIPReconciler) emitEventf(obj runtime.Object, eventtype, reason, m
 	if r.Recorder != nil {
 		r.Recorder.Eventf(obj, eventtype, reason, messageFmt, args...)
 	}
+}
+
+func (r *BannedIPReconciler) notifyBanEvent(policy *v1alpha1.BanPolicy, ban *v1alpha1.BannedIP, eventType notifier.EventType) {
+	if r.Notifier == nil || policy == nil || ban == nil || len(policy.Spec.Notifications) == 0 {
+		return
+	}
+	source := ban.Spec.Source
+	if source == "" {
+		source = v1alpha1.BanSourceManual
+	}
+	var expiresAt *time.Time
+	if ban.Spec.ExpiresAt != nil {
+		t := ban.Spec.ExpiresAt.Time
+		expiresAt = &t
+	}
+	r.Notifier.Notify(notifier.Event{
+		Type:         eventType,
+		Timestamp:    time.Now().UTC(),
+		Namespace:    ban.Namespace,
+		PolicyName:   ban.Spec.PolicyName,
+		IP:           ban.Spec.IP,
+		Source:       source,
+		Reason:       ban.Spec.Reason,
+		OffenseCount: ban.Spec.OffenseCount,
+		ExpiresAt:    expiresAt,
+		Mode:         string(policy.Spec.Enforcement.Mode),
+		Country:      ban.Spec.Country,
+	}, notificationSpecsToTargets(policy.Spec.Notifications))
+}
+
+func notificationSpecsToTargets(specs []v1alpha1.NotificationSpec) []notifier.TargetConfig {
+	if len(specs) == 0 {
+		return nil
+	}
+	targets := make([]notifier.TargetConfig, 0, len(specs))
+	for _, s := range specs {
+		tc := notifier.TargetConfig{
+			Name:     s.Name,
+			Provider: notifier.ProviderType(s.Provider),
+			URL:      s.URL,
+			Headers:  s.Headers,
+			Timeout:  s.Timeout.Duration,
+		}
+		if s.SecretRef != nil {
+			tc.SecretRef = &notifier.SecretRef{
+				Namespace: s.SecretRef.Namespace,
+				Name:      s.SecretRef.Name,
+				URLKey:    s.SecretRef.URLKey,
+				TokenKey:  s.SecretRef.TokenKey,
+				UserKey:   s.SecretRef.UserKey,
+			}
+		}
+		if len(s.Events) > 0 {
+			tc.Events = make([]notifier.EventType, 0, len(s.Events))
+			for _, ev := range s.Events {
+				tc.Events = append(tc.Events, notifier.EventType(ev))
+			}
+		}
+		targets = append(targets, tc)
+	}
+	return targets
 }
 
 func (r *BannedIPReconciler) SetupWithManager(mgr ctrl.Manager) error {

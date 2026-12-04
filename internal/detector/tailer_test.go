@@ -823,3 +823,181 @@ func TestPodTailerTimestampStrippingWithPresetsIgnoreJSONAndProxyHops(t *testing
 		<-done
 	})
 }
+
+func TestPodTailerGeoInstantBanMultiplierAndCountry(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/default/pods/edge-pod/log", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		flusher, _ := w.(http.Flusher)
+		// 1. Allowlisted IP from denied country -> must NOT be banned
+		fmt.Fprintln(w, `2026-05-10T12:00:01.100000000Z {"msg":"auth_failed","ip":"10.0.0.9","cf_ipcountry":"CN"}`)
+		// 2. Non-denied country (US) with 1 strike (maxRetry=5) -> must NOT be banned
+		fmt.Fprintln(w, `2026-05-10T12:00:01.200000000Z {"msg":"auth_failed","ip":"198.51.100.10","cf_ipcountry":"US"}`)
+		// 3. Denied country (CN) with 1 strike -> InstantBan=true triggers immediately with 4x multiplier (capped at MaxBanDuration=30m)
+		fmt.Fprintln(w, `2026-05-10T12:00:01.300000000Z {"msg":"auth_failed","ip":"203.0.113.77","cf_ipcountry":"CN"}`)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	})
+
+	kc := newTestKubeClient(t, mux)
+	policy := &v1alpha1.BanPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "geo-policy", Namespace: "default"},
+		Spec: v1alpha1.BanPolicySpec{
+			Detection: v1alpha1.DetectionSpec{
+				ContainerName: "edge",
+				Pattern:       `"auth_failed"`,
+				IPField:       "ip",
+				Geo: &v1alpha1.GeoSpec{
+					CountryField:          "cf_ipcountry",
+					DenyCountries:         []string{"CN"},
+					InstantBan:            true,
+					BanDurationMultiplier: 4,
+				},
+			},
+			Threshold: v1alpha1.ThresholdSpec{
+				MaxRetry:    5,
+				FindTime:    metav1.Duration{Duration: 5 * time.Minute},
+				BanDuration: metav1.Duration{Duration: 10 * time.Minute},
+				Increment: &v1alpha1.BanIncrementSpec{
+					Enabled:        true,
+					Multiplier:     2,
+					MaxBanDuration: metav1.Duration{Duration: 30 * time.Minute},
+					RecidiveWindow: metav1.Duration{Duration: 1 * time.Hour},
+				},
+			},
+			Allowlist:     []string{"10.0.0.0/8"},
+			MaxActiveBans: 10,
+		},
+	}
+
+	fc := newFakeClientWithIndex(t, policy)
+	ext, err := NewExtractorFromSpec(policy.Spec.Detection)
+	if err != nil {
+		t.Fatalf("NewExtractorFromSpec: %v", err)
+	}
+	win, err := NewSlidingWindow(5, 5*time.Minute, policy.Spec.Allowlist)
+	if err != nil {
+		t.Fatalf("NewSlidingWindow: %v", err)
+	}
+	geoEval, err := NewGeoEvaluator(GeoConfig{
+		CountryField:          policy.Spec.Detection.Geo.CountryField,
+		DenyCountries:         policy.Spec.Detection.Geo.DenyCountries,
+		InstantBan:            policy.Spec.Detection.Geo.InstantBan,
+		BanDurationMultiplier: policy.Spec.Detection.Geo.BanDurationMultiplier,
+	})
+	if err != nil {
+		t.Fatalf("NewGeoEvaluator: %v", err)
+	}
+
+	tailer := &PodTailer{
+		KubeClient:     kc,
+		Client:         fc,
+		Policy:         policy,
+		Extractor:      ext,
+		Window:         win,
+		Geo:            geoEval,
+		initialBackoff: 5 * time.Millisecond,
+		maxBackoff:     20 * time.Millisecond,
+	}
+	defer func() { _ = tailer.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tailer.Run(ctx, "edge-pod")
+	}()
+
+	deniedKey := types.NamespacedName{
+		Name:      BannedIPResourceName(policy.Name, "203.0.113.77"),
+		Namespace: "default",
+	}
+	waitForCondition(t, 3*time.Second, "geo instant-ban BannedIP created", func() bool {
+		var ban v1alpha1.BannedIP
+		return fc.Get(context.Background(), deniedKey, &ban) == nil
+	})
+
+	cancel()
+	<-done
+
+	var ban v1alpha1.BannedIP
+	if err := fc.Get(context.Background(), deniedKey, &ban); err != nil {
+		t.Fatalf("Get denied BannedIP: %v", err)
+	}
+	if ban.Spec.Country != "CN" {
+		t.Errorf("Spec.Country = %q, want CN", ban.Spec.Country)
+	}
+	if !strings.Contains(ban.Spec.Reason, "geo instant-ban (CN)") {
+		t.Errorf("Spec.Reason = %q, want geo instant-ban (CN)", ban.Spec.Reason)
+	}
+	// 10m * 4 = 40m, capped by MaxBanDuration = 30m.
+	if ban.Spec.ExpiresAt == nil {
+		t.Fatal("Spec.ExpiresAt is nil")
+	}
+	dur := time.Until(ban.Spec.ExpiresAt.Time)
+	if dur < 29*time.Minute || dur > 31*time.Minute {
+		t.Errorf("ban duration = %s, want ~30m (capped by MaxBanDuration)", dur)
+	}
+
+	// Verify allowlisted IP and single-strike US IP were NOT banned.
+	for _, untouchedIP := range []string{"10.0.0.9", "198.51.100.10"} {
+		k := types.NamespacedName{Name: BannedIPResourceName(policy.Name, untouchedIP), Namespace: "default"}
+		var other v1alpha1.BannedIP
+		if err := fc.Get(context.Background(), k, &other); err == nil {
+			t.Errorf("expected IP %s NOT to be banned, but found BannedIP %s", untouchedIP, other.Name)
+		}
+	}
+}
+
+func TestPodTailerOnMaxBansReachedCallback(t *testing.T) {
+	ctx := context.Background()
+	policy := &v1alpha1.BanPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "cap-policy", Namespace: "default"},
+		Spec: v1alpha1.BanPolicySpec{
+			Detection: v1alpha1.DetectionSpec{Pattern: `failed (?P<ip>\S+)`},
+			Threshold: v1alpha1.ThresholdSpec{
+				MaxRetry:    1,
+				FindTime:    metav1.Duration{Duration: 1 * time.Minute},
+				BanDuration: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			MaxActiveBans: 1,
+		},
+	}
+
+	fc := newFakeClientWithIndex(t, policy)
+	win, err := NewSlidingWindow(1, time.Minute, nil)
+	if err != nil {
+		t.Fatalf("NewSlidingWindow: %v", err)
+	}
+
+	var mu sync.Mutex
+	var gotIP string
+	var gotActive int
+	tailer := &PodTailer{
+		Client: fc,
+		Policy: policy,
+		Window: win,
+		OnMaxBansReached: func(ip string, active int) {
+			mu.Lock()
+			defer mu.Unlock()
+			gotIP = ip
+			gotActive = active
+		},
+	}
+
+	now := time.Now()
+	if err := tailer.ensureBannedIP(ctx, "203.0.113.1", 1, now); err != nil {
+		t.Fatalf("first ban should succeed: %v", err)
+	}
+	if err := tailer.ensureBannedIP(ctx, "203.0.113.2", 1, now); err == nil {
+		t.Fatal("second ban should fail due to maxActiveBans=1")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotIP != "203.0.113.2" || gotActive != 1 {
+		t.Errorf("OnMaxBansReached got (%q, %d), want (203.0.113.2, 1)", gotIP, gotActive)
+	}
+}

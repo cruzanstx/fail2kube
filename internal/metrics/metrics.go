@@ -77,6 +77,33 @@ var (
 		},
 		[]string{"namespace", "policy"},
 	)
+
+	// GeoMatchesTotal counts log matches where reactive geofencing matched a denied/non-allowed country.
+	GeoMatchesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fail2kube_geo_matches_total",
+			Help: "Total number of log matches that triggered a geofencing country rule.",
+		},
+		[]string{"namespace", "policy", "country"},
+	)
+
+	// RecidiveTriggersTotal counts cross-jail recidive escalations triggered by a recidive BanPolicy.
+	RecidiveTriggersTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fail2kube_recidive_triggers_total",
+			Help: "Total number of cross-jail recidive ban escalations triggered.",
+		},
+		[]string{"namespace", "policy"},
+	)
+
+	// NotificationsSentTotal counts outbound webhook/notification delivery attempts by provider, event, and status.
+	NotificationsSentTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fail2kube_notifications_sent_total",
+			Help: "Total number of outbound notifications dispatched.",
+		},
+		[]string{"namespace", "policy", "provider", "event", "status"},
+	)
 )
 
 func init() {
@@ -89,5 +116,8 @@ func init() {
 		ActiveBans,
 		WatchedPods,
 		NetworkPolicyConflicts,
+		GeoMatchesTotal,
+		RecidiveTriggersTotal,
+		NotificationsSentTotal,
 	)
 }

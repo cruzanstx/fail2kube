@@ -23,6 +23,7 @@ import (
 
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
+	"github.com/cruzanstx/fail2kube/internal/notifier"
 )
 
 var (
@@ -93,6 +94,14 @@ func TestMain(m *testing.M) {
 		},
 	}
 
+	dispatcher := notifier.NewDispatcher(mgr.GetClient())
+	if err := mgr.Add(dispatcher); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to add notification dispatcher: %v\n", err)
+		mgrCancel()
+		_ = testEnv.Stop()
+		os.Exit(1)
+	}
+
 	// Register BannedIPReconciler first so the .spec.policyName field index is installed
 	// before BanPolicyReconciler starts querying it.
 	if err := (&BannedIPReconciler{
@@ -100,6 +109,7 @@ func TestMain(m *testing.M) {
 		Scheme:    mgr.GetScheme(),
 		Recorder:  mgr.GetEventRecorderFor("bannedip-controller"),
 		Enforcers: enforcers,
+		Notifier:  dispatcher,
 	}).SetupWithManager(mgr); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to setup BannedIPReconciler: %v\n", err)
 		mgrCancel()
@@ -113,6 +123,7 @@ func TestMain(m *testing.M) {
 		KubeClient: fake.NewSimpleClientset(),
 		Recorder:   mgr.GetEventRecorderFor("banpolicy-controller"),
 		Enforcers:  enforcers,
+		Notifier:   dispatcher,
 		RootCtx:    suiteCtx,
 	}).SetupWithManager(mgr); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to setup BanPolicyReconciler: %v\n", err)
