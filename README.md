@@ -31,21 +31,22 @@ A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtim
          │  client-go GetLogs(Follow: true, Timestamps: true)
          ▼
   BanPolicyReconciler ──▶ PodTailer (Multi-container fan-out + Restart dedup
-         │                           + Extractor + SlidingWindow + Recidive)
+         │                           + Extractor + GeoEvaluator + SlidingWindow)
+         │  ├── Cross-Jail RecidiveTracker (watches BannedIP across jails)
+         │  └── Conflict Detector (watches overlapping NetworkPolicies)
          │                        │  threshold breached (and not allowlisted)
          │                        ▼
          │                  BannedIP CR (TTL or permanent)
          │                        │
          │                        ▼
          │                BannedIPReconciler (finalizer + TTL requeue)
-         │                        │
-         ▼                        ▼
-  Conflict Detector        Enforcer.Sync / Cleanup
-  (watches other           ├── DryRun (log/observe only)
-   NetworkPolicies)        ├── NetworkPolicy (dual-stack 0.0.0.0/0 & ::/0 ipBlock.except)
-                           ├── IngressPolicy (built-in Ingress denylist annotation)
-                           ├── GatewayPolicy (Envoy Gateway SecurityPolicy / Cilium CNP & CCNP)
-                           └── AdminNetworkPolicy (cluster-scoped explicit Deny)
+         │                  ├── Async Notifier (generic / Discord / Slack / ntfy / Pushover)
+         │                  └── Enforcer.Sync / Cleanup
+         │                        ├── DryRun (log/observe only)
+         │                        ├── NetworkPolicy (dual-stack 0.0.0.0/0 & ::/0 ipBlock.except)
+         │                        ├── IngressPolicy (built-in Ingress denylist annotation)
+         │                        ├── GatewayPolicy (Envoy Gateway SecurityPolicy / Cilium CNP & CCNP)
+         │                        └── AdminNetworkPolicy (cluster-scoped explicit Deny)
 ```
 
 ---
@@ -246,6 +247,72 @@ Metrics are exposed on `:8080/metrics` (configurable via `--metrics-bind-address
 | `fail2kube_geo_matches_total` | Counter | `namespace`, `policy`, `country` | Log matches triggering a geofencing country rule |
 | `fail2kube_recidive_triggers_total` | Counter | `namespace`, `policy` | Cross-jail recidive escalations triggered |
 | `fail2kube_notifications_sent_total` | Counter | `namespace`, `policy`, `provider`, `event`, `status` | Outbound notification deliveries (`status="success"` or `"error"`) |
+
+---
+
+## Quick Examples (`v0.2.0` Features)
+
+### Reactive Geofencing (Zero-DB Header or Mounted `.mmdb`)
+
+```yaml
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: ingress-geofence
+spec:
+  selector:
+    matchLabels:
+      app: traefik
+  detection:
+    preset: traefik-auth
+    geo:
+      countryField: cf_ipcountry     # zero-DB fast path (or use mmdbPath: /geoip/GeoLite2-Country.mmdb)
+      denyCountries: ["CN", "RU"]
+      instantBan: true               # 1-strike ban when country matches
+      banDurationMultiplier: 4
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+  enforcement:
+    mode: NetworkPolicy
+```
+
+### Webhook Notifications (Discord / Slack / ntfy / Pushover / Generic)
+
+```yaml
+notifications:
+  - name: discord-alerts
+    provider: discord
+    events: ["ban", "unban", "maxBansReached"]
+    secretRef:
+      name: fail2kube-webhooks
+      urlKey: discord-url
+```
+
+### Cross-Jail `recidive` Escalation
+
+```yaml
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: global-recidive
+spec:
+  selector:
+    matchLabels: {}
+  detection:
+    recidive:
+      enabled: true
+      sourcePolicies: ["sshd-jail", "kube-system/ingress-nginx-http-401"]
+      ignoreManualBans: true
+  threshold:
+    maxRetry: 3
+    findTime: 24h
+    banDuration: 168h
+  enforcement:
+    mode: AdminNetworkPolicy
+    adminNetworkPolicyPriority: 50
+```
 
 ---
 
