@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
+	"github.com/cruzanstx/fail2kube/internal/blocklist"
 	"github.com/cruzanstx/fail2kube/internal/detector"
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
 	"github.com/cruzanstx/fail2kube/internal/metrics"
@@ -37,12 +38,13 @@ import (
 const banPolicyFinalizer = "fail2kube.io/policy-finalizer"
 
 type policySession struct {
-	generation int64
-	isRecidive bool
-	recidive   *detector.RecidiveTracker
-	window     *detector.SlidingWindow
-	tailer     *detector.PodTailer
-	pods       map[string]context.CancelFunc
+	generation      int64
+	isRecidive      bool
+	isBlocklistOnly bool
+	recidive        *detector.RecidiveTracker
+	window          *detector.SlidingWindow
+	tailer          *detector.PodTailer
+	pods            map[string]context.CancelFunc
 }
 
 // BanPolicyReconciler manages pod log tailers, cross-jail recidive trackers,
@@ -54,6 +56,7 @@ type BanPolicyReconciler struct {
 	Recorder   record.EventRecorder
 	Enforcers  map[v1alpha1.EnforcementMode]enforcer.Enforcer
 	Notifier   *notifier.Dispatcher
+	Blocklists *BlocklistCache
 
 	// RootCtx is the manager's lifecycle context so tailer goroutines stop on shutdown.
 	RootCtx context.Context
@@ -68,6 +71,7 @@ type BanPolicyReconciler struct {
 // +kubebuilder:rbac:groups=fail2kube.io,resources=bannedips,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;update;patch
@@ -83,6 +87,9 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		if client.IgnoreNotFound(err) == nil {
 			r.stopSession(req.NamespacedName)
+			if r.Blocklists != nil {
+				r.Blocklists.ForgetPolicy(req.NamespacedName)
+			}
 			r.deletePolicyMetrics(req.Namespace, req.Name)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -90,6 +97,9 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if !policy.DeletionTimestamp.IsZero() {
 		r.stopSession(req.NamespacedName)
+		if r.Blocklists != nil {
+			r.Blocklists.ForgetPolicy(req.NamespacedName)
+		}
 
 		// Drain all BannedIPs owned by this policy before running enforcer cleanup so
 		// an in-flight BannedIPReconciler cannot re-create cluster-scoped or external
@@ -171,16 +181,55 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	sess, err := r.ensureSession(req.NamespacedName, &policy)
+	sess, err := r.ensureSession(ctx, req.NamespacedName, &policy)
 	if err != nil {
 		r.stopSession(req.NamespacedName)
 		r.markInvalid(ctx, &policy, "InvalidDetectionConfig", err.Error())
 		return ctrl.Result{}, nil
 	}
 
+	var blocklistCount int32
+	var blocklistSyncedAt *metav1.Time
+	var blocklistRequeue time.Duration
+	if len(policy.Spec.Blocklists) > 0 {
+		blCache := r.blocklistCache()
+		blCIDRs, syncedAt, requeueAfter, syncErrs := blCache.SyncPolicy(ctx, &policy, false)
+		for _, syncErr := range syncErrs {
+			logger.Error(syncErr, "blocklist source sync failed", "policy", policy.Name)
+			r.emitEventf(&policy, corev1.EventTypeWarning, "BlocklistSyncError", "%v", syncErr)
+		}
+		blocklistCount = int32(len(blCIDRs))
+		if !syncedAt.IsZero() {
+			t := metav1.NewTime(syncedAt)
+			blocklistSyncedAt = &t
+		}
+		blocklistRequeue = requeueAfter
+		metrics.BlocklistCIDRs.WithLabelValues(policy.Namespace, policy.Name).Set(float64(blocklistCount))
+
+		if err := syncPolicyEnforcement(ctx, r.Client, r.Enforcers, blCache, &policy, ""); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		metrics.BlocklistCIDRs.WithLabelValues(policy.Namespace, policy.Name).Set(0)
+		if r.Blocklists != nil && r.Blocklists.ForgetPolicy(req.NamespacedName) {
+			if err := syncPolicyEnforcement(ctx, r.Client, r.Enforcers, r.Blocklists, &policy, ""); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
 	var watchedCount int32
 	var readyCond metav1.Condition
-	if sess.isRecidive {
+	if sess.isBlocklistOnly {
+		watchedCount = 0
+		readyCond = metav1.Condition{
+			Type:               "Ready",
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: policy.Generation,
+			Reason:             "BlocklistActive",
+			Message:            fmt.Sprintf("Enforcing %d blocklist CIDR(s)", blocklistCount),
+		}
+	} else if sess.isRecidive {
 		if err := r.reconcileRecidive(ctx, &policy, sess); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -239,6 +288,12 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			ObservedGeneration: policy.Generation,
 			Reason:             "Watching",
 			Message:            fmt.Sprintf("Watching %d pod(s)", watchedCount),
+		}
+	}
+
+	if sess.window != nil && policy.Spec.StateCheckpoint != nil && policy.Spec.StateCheckpoint.Enabled {
+		if err := saveStateCheckpoint(ctx, r.Client, r.Scheme, &policy, sess.window); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -316,6 +371,8 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		latest.Status.ObservedGeneration = latest.Generation
 		latest.Status.WatchedPods = watchedCount
 		latest.Status.ActiveBans = activeBans
+		latest.Status.BlocklistCIDRs = blocklistCount
+		latest.Status.BlocklistSyncedAt = blocklistSyncedAt
 		meta.SetStatusCondition(&latest.Status.Conditions, conflictCond)
 		meta.SetStatusCondition(&latest.Status.Conditions, readyCond)
 		if apiequality.Semantic.DeepEqual(before, &latest.Status) {
@@ -328,7 +385,27 @@ func (r *BanPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if blocklistRequeue > 0 {
+		return ctrl.Result{RequeueAfter: blocklistRequeue}, nil
+	}
 	return ctrl.Result{}, nil
+}
+
+func (r *BanPolicyReconciler) blocklistCache() *BlocklistCache {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Blocklists == nil {
+		r.Blocklists = NewBlocklistCache(blocklist.NewSyncer(blocklist.WithReader(r.Client)))
+	}
+	return r.Blocklists
+}
+
+func hasDetection(policy *v1alpha1.BanPolicy) bool {
+	if policy == nil {
+		return false
+	}
+	d := policy.Spec.Detection
+	return d.Pattern != "" || len(d.Patterns) > 0 || d.Preset != "" || (d.Recidive != nil && d.Recidive.Enabled)
 }
 
 func isRecidivePolicy(policy *v1alpha1.BanPolicy) bool {
@@ -363,23 +440,24 @@ func recidiveMatchesNamespace(policy *v1alpha1.BanPolicy, banNS, banPolicyName s
 	return false
 }
 
-func (r *BanPolicyReconciler) ensureSession(key types.NamespacedName, policy *v1alpha1.BanPolicy) (*policySession, error) {
+func (r *BanPolicyReconciler) ensureSession(ctx context.Context, key types.NamespacedName, policy *v1alpha1.BanPolicy) (*policySession, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if r.sessions == nil {
 		r.sessions = make(map[types.NamespacedName]*policySession)
 	}
-
 	if existing, ok := r.sessions[key]; ok && existing.generation == policy.Generation {
+		r.mu.Unlock()
 		return existing, nil
-	} else if ok {
-		for _, cancel := range existing.pods {
-			cancel()
+	}
+	r.mu.Unlock()
+
+	if !hasDetection(policy) && len(policy.Spec.Blocklists) > 0 {
+		sess := &policySession{
+			generation:      policy.Generation,
+			isBlocklistOnly: true,
+			pods:            make(map[string]context.CancelFunc),
 		}
-		if existing.tailer != nil {
-			_ = existing.tailer.Close()
-		}
+		return r.installSession(key, policy.Generation, sess), nil
 	}
 
 	maxRetry := int(policy.Spec.Threshold.MaxRetry)
@@ -393,6 +471,10 @@ func (r *BanPolicyReconciler) ensureSession(key types.NamespacedName, policy *v1
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init sliding window: %w", err)
+	}
+
+	if err := hydrateWindowState(ctx, r.Client, policy, window); err != nil {
+		log.FromContext(ctx).Error(err, "failed to hydrate offense state; continuing with fresh window", "policy", policy.Name)
 	}
 
 	if isRecidivePolicy(policy) {
@@ -420,8 +502,7 @@ func (r *BanPolicyReconciler) ensureSession(key types.NamespacedName, policy *v1
 			window:     window,
 			pods:       make(map[string]context.CancelFunc),
 		}
-		r.sessions[key] = sess
-		return sess, nil
+		return r.installSession(key, policy.Generation, sess), nil
 	}
 
 	extractor, err := detector.NewExtractorFromSpec(policy.Spec.Detection)
@@ -464,23 +545,56 @@ func (r *BanPolicyReconciler) ensureSession(key types.NamespacedName, policy *v1
 		}
 	}
 
+	var onOffense func(cbCtx context.Context)
+	if policyCopy.Spec.StateCheckpoint != nil && policyCopy.Spec.StateCheckpoint.Enabled {
+		onOffense = func(cbCtx context.Context) {
+			if err := saveStateCheckpoint(cbCtx, r.Client, r.Scheme, policyCopy, window); err != nil {
+				log.FromContext(cbCtx).Error(err, "failed to save offense state checkpoint", "policy", policyCopy.Name)
+			}
+		}
+	}
+
 	sess := &policySession{
 		generation: policy.Generation,
 		window:     window,
 		tailer: &detector.PodTailer{
-			KubeClient:       r.KubeClient,
-			Client:           r.Client,
-			Policy:           policyCopy,
-			Extractor:        extractor,
-			Window:           window,
-			Geo:              geoEval,
-			Recorder:         r.Recorder,
-			OnMaxBansReached: onMaxBans,
+			KubeClient:        r.KubeClient,
+			Client:            r.Client,
+			Policy:            policyCopy,
+			Extractor:         extractor,
+			Window:            window,
+			Geo:               geoEval,
+			Recorder:          r.Recorder,
+			OnMaxBansReached:  onMaxBans,
+			OnOffenseRecorded: onOffense,
 		},
 		pods: make(map[string]context.CancelFunc),
 	}
+	return r.installSession(key, policy.Generation, sess), nil
+}
+
+func (r *BanPolicyReconciler) installSession(key types.NamespacedName, generation int64, sess *policySession) *policySession {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sessions == nil {
+		r.sessions = make(map[types.NamespacedName]*policySession)
+	}
+	if existing, ok := r.sessions[key]; ok {
+		if existing.generation == generation {
+			if sess.tailer != nil {
+				_ = sess.tailer.Close()
+			}
+			return existing
+		}
+		for _, cancel := range existing.pods {
+			cancel()
+		}
+		if existing.tailer != nil {
+			_ = existing.tailer.Close()
+		}
+	}
 	r.sessions[key] = sess
-	return sess, nil
+	return sess
 }
 
 func (r *BanPolicyReconciler) stopSession(key types.NamespacedName) {
@@ -658,6 +772,9 @@ func (r *BanPolicyReconciler) ensureRecidiveBannedIP(
 		if escalated {
 			metrics.BansEscalatedTotal.WithLabelValues(policy.Namespace, policy.Name).Inc()
 		}
+		if err := saveStateCheckpoint(ctx, r.Client, r.Scheme, policy, sess.window); err != nil {
+			log.FromContext(ctx).Error(err, "failed to save offense state checkpoint", "policy", policy.Name)
+		}
 		return nil
 	}
 
@@ -687,6 +804,9 @@ func (r *BanPolicyReconciler) ensureRecidiveBannedIP(
 	if escalated {
 		metrics.BansEscalatedTotal.WithLabelValues(policy.Namespace, policy.Name).Inc()
 	}
+	if err := saveStateCheckpoint(ctx, r.Client, r.Scheme, policy, sess.window); err != nil {
+		log.FromContext(ctx).Error(err, "failed to save offense state checkpoint", "policy", policy.Name)
+	}
 	return nil
 }
 
@@ -715,6 +835,7 @@ func (r *BanPolicyReconciler) deletePolicyMetrics(namespace, name string) {
 	metrics.ActiveBans.DeleteLabelValues(namespace, name)
 	metrics.WatchedPods.DeleteLabelValues(namespace, name)
 	metrics.NetworkPolicyConflicts.DeleteLabelValues(namespace, name)
+	metrics.BlocklistCIDRs.DeleteLabelValues(namespace, name)
 }
 
 func (r *BanPolicyReconciler) markInvalid(ctx context.Context, policy *v1alpha1.BanPolicy, reason, message string) {
@@ -761,7 +882,7 @@ func (r *BanPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		var reqs []reconcile.Request
 		for i := range policies.Items {
 			p := &policies.Items[i]
-			if isRecidivePolicy(p) {
+			if isRecidivePolicy(p) || !hasDetection(p) {
 				continue
 			}
 			sel, err := metav1.LabelSelectorAsSelector(&p.Spec.Selector)
@@ -826,10 +947,40 @@ func (r *BanPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	}
 
+	mapConfigMapToPolicies := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		var policies v1alpha1.BanPolicyList
+		if err := r.List(ctx, &policies); err != nil {
+			return nil
+		}
+		var reqs []reconcile.Request
+		for i := range policies.Items {
+			p := &policies.Items[i]
+			for _, bl := range p.Spec.Blocklists {
+				if bl.ConfigMapRef == nil {
+					continue
+				}
+				refNS := strings.TrimSpace(bl.ConfigMapRef.Namespace)
+				if refNS == "" {
+					refNS = p.Namespace
+				}
+				if refNS == obj.GetNamespace() && bl.ConfigMapRef.Name == obj.GetName() {
+					key := types.NamespacedName{Name: p.Name, Namespace: p.Namespace}
+					if r.Blocklists != nil {
+						r.Blocklists.InvalidatePolicy(key)
+					}
+					reqs = append(reqs, reconcile.Request{NamespacedName: key})
+					break
+				}
+			}
+		}
+		return reqs
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.BanPolicy{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapPodToPolicies)).
 		Watches(&v1alpha1.BannedIP{}, handler.EnqueueRequestsFromMapFunc(mapBannedIPToPolicy)).
 		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapNetworkPolicyToPolicies)).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapConfigMapToPolicies)).
 		Complete(r)
 }

@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: custom-threat-blocklist
+  namespace: default
+data:
+  cidrs.txt: |
+    # Static custom blocklist (air-gapped or internal feeds)
+    198.51.100.0/24 ; known scanner range
+    203.0.113.42
+---
+apiVersion: fail2kube.io/v1alpha1
+kind: BanPolicy
+metadata:
+  name: threat-feed-blocklist
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: web
+  blocklists:
+    - name: spamhaus-drop
+      preset: spamhaus-drop
+      refreshInterval: 6h
+      maxCIDRs: 2000
+    - name: custom-static
+      configMapRef:
+        name: custom-threat-blocklist
+        key: cidrs.txt
+      refreshInterval: 10m
+  blocklistMaxCIDRs: 5000
+  allowlist:
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+  threshold:
+    maxRetry: 5
+    findTime: 5m
+    banDuration: 1h
+  enforcement:
+    mode: NetworkPolicy
+  stateCheckpoint:
+    enabled: true
+    maxEntries: 5000
+  maxBanHistory: 20

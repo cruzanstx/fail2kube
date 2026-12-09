@@ -14,6 +14,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
+	"github.com/cruzanstx/fail2kube/internal/blocklist"
 	"github.com/cruzanstx/fail2kube/internal/controller"
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
 	// Register Prometheus metrics on controller-runtime's registry.
@@ -92,14 +93,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	blocklistCache := controller.NewBlocklistCache(blocklist.NewSyncer(blocklist.WithReader(mgr.GetClient())))
+
 	// Register BannedIPReconciler FIRST so the .spec.policyName cache field index
 	// is installed before BanPolicyReconciler starts querying it.
 	if err := (&controller.BannedIPReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Recorder:  mgr.GetEventRecorderFor("bannedip-controller"),
-		Enforcers: enforcers,
-		Notifier:  dispatcher,
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		Recorder:   mgr.GetEventRecorderFor("bannedip-controller"),
+		Enforcers:  enforcers,
+		Notifier:   dispatcher,
+		Blocklists: blocklistCache,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BannedIP")
 		os.Exit(1)
@@ -112,6 +116,7 @@ func main() {
 		Recorder:   mgr.GetEventRecorderFor("banpolicy-controller"),
 		Enforcers:  enforcers,
 		Notifier:   dispatcher,
+		Blocklists: blocklistCache,
 		RootCtx:    signalCtx,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "BanPolicy")

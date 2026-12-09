@@ -63,9 +63,94 @@ spec:
                 items:
                   type: string
                 type: array
+              blocklistMaxCIDRs:
+                default: 5000
+                description: BlocklistMaxCIDRs caps the total merged CIDRs across
+                  all configured Blocklists (default 5000).
+                format: int32
+                minimum: 1
+                type: integer
+              blocklists:
+                description: Blocklists optionally configures curated threat feeds
+                  or ConfigMap CIDR lists to enforce alongside reactive bans.
+                items:
+                  description: BlocklistSourceSpec configures a static or curated
+                    threat-feed blocklist source.
+                  properties:
+                    configMapRef:
+                      description: ConfigMapRef reads a newline-delimited IP/CIDR
+                        list from a Kubernetes ConfigMap.
+                      properties:
+                        key:
+                          description: Key is the ConfigMap data key containing the
+                            IP/CIDR list.
+                          minLength: 1
+                          type: string
+                        name:
+                          description: Name is the name of the Kubernetes ConfigMap.
+                          minLength: 1
+                          type: string
+                        namespace:
+                          description: Namespace optionally overrides the BanPolicy
+                            namespace when reading the ConfigMap.
+                          type: string
+                      required:
+                      - key
+                      - name
+                      type: object
+                    headers:
+                      additionalProperties:
+                        type: string
+                      description: Headers optionally adds custom HTTP headers when
+                        fetching a remote URL.
+                      type: object
+                    maxCIDRs:
+                      default: 2000
+                      description: MaxCIDRs caps the maximum number of CIDRs accepted
+                        from this source (default 2000).
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    name:
+                      description: Name optionally identifies this blocklist source
+                        in logs and metrics.
+                      type: string
+                    preset:
+                      description: Preset selects a built-in curated threat-feed URL.
+                      enum:
+                      - ""
+                      - spamhaus-drop
+                      - spamhaus-dropv6
+                      - tor-exit
+                      - firehol-l1
+                      type: string
+                    refreshInterval:
+                      default: 6h
+                      description: RefreshInterval controls how often this blocklist
+                        source is re-synced (default "6h").
+                      format: duration
+                      type: string
+                    timeout:
+                      description: Timeout optionally overrides the per-source fetch
+                        timeout (default "15s").
+                      format: duration
+                      type: string
+                    url:
+                      description: URL is an HTTP(S) endpoint returning a newline-delimited
+                        IP/CIDR list.
+                      maxLength: 2048
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of preset, url, or configMapRef must be specified
+                    rule: '((has(self.preset) && self.preset != '''') ? 1 : 0) + ((has(self.url)
+                      && self.url != '''') ? 1 : 0) + (has(self.configMapRef) ? 1
+                      : 0) == 1'
+                maxItems: 32
+                type: array
               detection:
-                description: DetectionSpec configures how pod logs are parsed to detect
-                  offending client IPs.
+                description: Detection configures reactive log or recidive detection.
+                  Optional when Blocklists is set.
                 properties:
                   containerName:
                     description: ContainerName optionally restricts log tailing to
@@ -202,12 +287,6 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
-                x-kubernetes-validations:
-                - message: at least one of detection.pattern, detection.patterns,
-                    detection.preset, or detection.recidive.enabled must be set
-                  rule: (has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns)
-                    && size(self.patterns) > 0) || (has(self.preset) && size(self.preset)
-                    > 0) || (has(self.recidive) && self.recidive.enabled)
               enforcement:
                 description: EnforcementSpec selects how bans are enforced in Kubernetes.
                 properties:
@@ -309,6 +388,14 @@ spec:
                   to limit blast radius.
                 format: int32
                 minimum: 1
+                type: integer
+              maxBanHistory:
+                default: 20
+                description: MaxBanHistory caps the number of recent ban lifecycle
+                  entries retained in status.recentBans (default 20).
+                format: int32
+                maximum: 100
+                minimum: 0
                 type: integer
               notifications:
                 description: Notifications optionally configures webhook and alerting
@@ -434,6 +521,28 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              stateCheckpoint:
+                description: StateCheckpoint optionally persists repeat-offense history
+                  to a ConfigMap across controller restarts.
+                properties:
+                  configMapName:
+                    description: ConfigMapName optionally overrides the checkpoint
+                      ConfigMap name (defaults to "fail2kube-state-<policy>").
+                    type: string
+                  enabled:
+                    description: Enabled persists repeat-offense history to a ConfigMap
+                      so bantime.increment survives controller restarts.
+                    type: boolean
+                  maxEntries:
+                    default: 5000
+                    description: MaxEntries caps the number of offense records persisted
+                      in the ConfigMap (default 5000).
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - enabled
+                type: object
               threshold:
                 description: ThresholdSpec configures Fail2Ban retry counting, ban
                   duration, and optional escalation.
@@ -493,12 +602,18 @@ spec:
                 - maxRetry
                 type: object
             required:
-            - detection
             - enforcement
             - selector
             - threshold
             type: object
             x-kubernetes-validations:
+            - message: at least one of detection.pattern, detection.patterns, detection.preset,
+                detection.recidive.enabled, or blocklists must be set
+              rule: (has(self.detection) && ((has(self.detection.pattern) && size(self.detection.pattern)
+                > 0) || (has(self.detection.patterns) && size(self.detection.patterns)
+                > 0) || (has(self.detection.preset) && size(self.detection.preset)
+                > 0) || (has(self.detection.recidive) && self.detection.recidive.enabled)))
+                || (has(self.blocklists) && size(self.blocklists) > 0)
             - message: banDuration must be greater than or equal to findTime
               rule: duration(self.threshold.banDuration) >= duration(self.threshold.findTime)
             - message: enforcement.targetRef is required for L7 enforcement modes
@@ -511,6 +626,12 @@ spec:
               activeBans:
                 format: int32
                 type: integer
+              blocklistCIDRs:
+                format: int32
+                type: integer
+              blocklistSyncedAt:
+                format: date-time
+                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -574,6 +695,36 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              recentBans:
+                items:
+                  description: BanHistoryEntry records a single ban lifecycle event
+                    in BanPolicy.status.recentBans.
+                  properties:
+                    bannedAt:
+                      format: date-time
+                      type: string
+                    country:
+                      type: string
+                    expiresAt:
+                      format: date-time
+                      type: string
+                    ip:
+                      type: string
+                    offenseCount:
+                      format: int32
+                      type: integer
+                    reason:
+                      type: string
+                    source:
+                      type: string
+                    unbannedAt:
+                      format: date-time
+                      type: string
+                  required:
+                  - bannedAt
+                  - ip
+                  type: object
+                type: array
               watchedPods:
                 format: int32
                 type: integer

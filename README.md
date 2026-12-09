@@ -32,6 +32,8 @@ A Kubernetes-native **Fail2Ban** operator written in Go using `controller-runtim
 | `[recidive]` (cross-jail escalation) | `spec.detection.recidive` (`enabled`, `sourcePolicies`, `excludePolicies`, `ignoreManualBans`) |
 | Reactive geofencing | `spec.detection.geo` (`countryField`, `countryRegex`, `mmdbPath`, `denyCountries`, `allowCountries`, `instantBan`, `banDurationMultiplier`) |
 | `action.d` notifications / webhooks | `spec.notifications[]` (`generic`, `discord`, `slack`, `ntfy`, `pushover` + `secretRef`) |
+| Curated threat-feed / static blocklists | `spec.blocklists[]` (`preset`: `spamhaus-drop`, `spamhaus-dropv6`, `tor-exit`, `firehol-l1`; custom `url`; or `configMapRef`) |
+| Persistent offense state / ban history | `spec.stateCheckpoint` (ConfigMap snapshot across restarts) & `status.recentBans` (`kubectl fail2kube history`) |
 | `bantime = -1` / `fail2ban-client set <jail> banip <ip>` | `kubectl fail2kube ban <ip> --policy <jail>` (or `BannedIP` with `spec.expiresAt` omitted) |
 | `fail2ban-client status [jail]` | `kubectl fail2kube status [policy-name]` |
 | `action.d` (`iptables` / `nftables`) | `NetworkPolicy`, `IngressPolicy`, `GatewayPolicy`, or `AdminNetworkPolicy` |
@@ -142,6 +144,8 @@ sequenceDiagram
 - **Reactive Geofencing (Zero-DB & Pure-Go MMDB):** `spec.detection.geo` resolves ISO-3166 country codes directly from JSON log fields (`countryField`, e.g. `cf_ipcountry`), log regexes (`countryRegex`), or a mounted MaxMind/DB-IP `.mmdb` file (`mmdbPath`, zero external Go dependencies). Supports `denyCountries`/`allowCountries`, `instantBan` (1-strike ban), `banDurationMultiplier`, and records the resolved country on `BannedIP.spec.country`.
 - **Async Webhook & Alert Notifications:** `spec.notifications` dispatches non-blocking `ban`, `unban`, and `maxBansReached` events to `generic`, `discord`, `slack`, `ntfy`, and `pushover` targets with Kubernetes `Secret` credential resolution (`secretRef.urlKey`, `tokenKey`, `userKey`).
 - **Cross-Jail Recidive:** `spec.detection.recidive.enabled: true` watches `BannedIP` events across multiple source jails (same-namespace or `namespace/policy` cross-namespace) without tailing pod logs, escalating repeat offenders to long-lived `source: recidive` bans while preventing self-triggering loops.
+- **Curated Threat-Feed & ConfigMap Blocklists:** `spec.blocklists` periodically syncs external HTTP(S) feeds (with built-in `spamhaus-drop`, `spamhaus-dropv6`, `tor-exit`, and `firehol-l1` presets plus ETag/Last-Modified caching) or air-gapped Kubernetes `ConfigMap` CIDR lists, filters out `spec.allowlist`, enforces them alongside reactive bans, and supports blocklist-only policies without pod log tailers.
+- **Restart-Resilient Offense State & Ban History:** `SlidingWindow` hydrates repeat-offense counts from active `BannedIP`s and optional `spec.stateCheckpoint` ConfigMaps (`fail2kube-state-<policy>`) so `bantime.increment` survives controller restarts; `status.recentBans` (bounded by `spec.maxBanHistory`) records recent ban/unban events inspectable via `kubectl fail2kube history`.
 - **Production Guardrails & Observability:** `maxActiveBans` blast-radius cap, `trustedProxyHops` right-to-left `X-Forwarded-For` parsing, JSON log `ipField` extraction, non-root distroless container, least-privilege RBAC, and ready-to-use Prometheus `ServiceMonitor`, `PrometheusRule`, and Grafana dashboard in [`config/monitoring/`](config/monitoring/).
 
 ---
@@ -237,6 +241,7 @@ Commands:
   ban <ip-or-cidr>       Manually ban an IP address or CIDR under a BanPolicy
   unban <ip-or-cidr>     Remove active ban(s) for an IP address or CIDR from a BanPolicy
   list                   List active BannedIP objects
+  history [policy-name]  Show recent ban history from BanPolicy status.recentBans
 
 Common Flags:
   --kubeconfig string    Path to the kubeconfig file to use
@@ -267,6 +272,10 @@ kubectl fail2kube list --policy ssh-jail -n production
 
 # Immediately unban an IP or CIDR
 kubectl fail2kube unban 203.0.113.42 --policy ssh-jail -n production
+
+# Inspect recent ban/unban history (single policy or all namespaces)
+kubectl fail2kube history ssh-jail -n production
+kubectl fail2kube history -A -o json
 ```
 
 ---
@@ -318,6 +327,8 @@ Metrics are exposed on `:8080/metrics` (configurable via `--metrics-bind-address
 | `fail2kube_geo_matches_total` | Counter | `namespace`, `policy`, `country` | Log matches triggering a geofencing country rule |
 | `fail2kube_recidive_triggers_total` | Counter | `namespace`, `policy` | Cross-jail recidive escalations triggered |
 | `fail2kube_notifications_sent_total` | Counter | `namespace`, `policy`, `provider`, `event`, `status` | Outbound notification deliveries (`status="success"` or `"error"`) |
+| `fail2kube_blocklist_cidrs` | Gauge | `namespace`, `policy` | Current number of active blocklist CIDRs loaded for a `BanPolicy` |
+| `fail2kube_blocklist_sync_errors_total` | Counter | `namespace`, `policy`, `source` | Total number of blocklist source sync errors |
 
 ---
 
@@ -400,6 +411,7 @@ Sample policies are provided in `config/samples/`:
 - [`banpolicy_geofence.yaml`](config/samples/banpolicy_geofence.yaml) — Reactive geofencing (`countryField` / `.mmdb`, `denyCountries`, `instantBan`, `banDurationMultiplier`) with the `traefik-auth` preset.
 - [`banpolicy_notifications.yaml`](config/samples/banpolicy_notifications.yaml) — Multi-provider webhook alerting (`discord`, `ntfy`, `generic`) with Kubernetes `Secret` (`secretRef`) credentials.
 - [`banpolicy_recidive_crossjail.yaml`](config/samples/banpolicy_recidive_crossjail.yaml) — Cross-jail `recidive` policy aggregating repeat bans across multiple source policies into long-lived `AdminNetworkPolicy` bans.
+- [`banpolicy_blocklist.yaml`](config/samples/banpolicy_blocklist.yaml) — Blocklist-only policy combining a curated threat-feed preset (`spamhaus-drop`) with a local `ConfigMap` CIDR list, `allowlist`, `stateCheckpoint`, and `maxBanHistory`.
 - [`bannedip_manual.yaml`](config/samples/bannedip_manual.yaml) — Manual permanent `BannedIP` (omit `spec.expiresAt`).
 
 ---

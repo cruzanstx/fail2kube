@@ -59,6 +59,22 @@ type unbanOutput struct {
 	Deleted   []string `json:"deleted"`
 }
 
+// banHistoryOutput is the JSON representation of a BanPolicy recentBans row.
+type banHistoryOutput struct {
+	Namespace    string `json:"namespace"`
+	Policy       string `json:"policy"`
+	IP           string `json:"ip"`
+	Source       string `json:"source"`
+	Country      string `json:"country,omitempty"`
+	OffenseCount int32  `json:"offenseCount"`
+	BannedAt     string `json:"bannedAt"`
+	ExpiresAt    string `json:"expiresAt,omitempty"`
+	UnbannedAt   string `json:"unbannedAt,omitempty"`
+	Status       string `json:"status"`
+	Reason       string `json:"reason,omitempty"`
+	bannedAtTime time.Time
+}
+
 // bannedIPResourceName computes the deterministic BannedIP resource name matching PodTailer.
 func bannedIPResourceName(policyName, ip string) string {
 	sum := sha256.Sum256([]byte(policyName + ":" + ip))
@@ -401,6 +417,160 @@ func (a *App) runList(ctx context.Context, common commonFlags, args []string) er
 		return nil
 	}
 	return writeBannedIPsTable(a.Stdout, rows, common.allNamespaces)
+}
+
+func (a *App) runHistory(ctx context.Context, common commonFlags, args []string) error {
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	common.bind(fs)
+
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := common.validateOutput(); err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("history accepts at most one policy name, got %d arguments", len(pos))
+	}
+	if len(pos) == 1 && common.allNamespaces {
+		return fmt.Errorf("cannot specify both a policy name and --all-namespaces")
+	}
+
+	c, ns, err := a.getClientAndNamespace(&common)
+	if err != nil {
+		return err
+	}
+
+	var policies []v1alpha1.BanPolicy
+	if len(pos) == 1 {
+		policyName := pos[0]
+		var policy v1alpha1.BanPolicy
+		if err := c.Get(ctx, types.NamespacedName{Name: policyName, Namespace: ns}, &policy); err != nil {
+			return fmt.Errorf("get BanPolicy %s/%s: %w", ns, policyName, err)
+		}
+		policies = []v1alpha1.BanPolicy{policy}
+	} else {
+		var list v1alpha1.BanPolicyList
+		var opts []client.ListOption
+		if !common.allNamespaces {
+			opts = append(opts, client.InNamespace(ns))
+		}
+		if err := c.List(ctx, &list, opts...); err != nil {
+			return fmt.Errorf("list BanPolicies: %w", err)
+		}
+		policies = list.Items
+	}
+
+	rows := make([]banHistoryOutput, 0)
+	for i := range policies {
+		p := &policies[i]
+		for _, entry := range p.Status.RecentBans {
+			rows = append(rows, toBanHistoryOutput(p.Namespace, p.Name, entry))
+		}
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if !rows[i].bannedAtTime.Equal(rows[j].bannedAtTime) {
+			return rows[i].bannedAtTime.After(rows[j].bannedAtTime)
+		}
+		if rows[i].Namespace != rows[j].Namespace {
+			return rows[i].Namespace < rows[j].Namespace
+		}
+		if rows[i].Policy != rows[j].Policy {
+			return rows[i].Policy < rows[j].Policy
+		}
+		return rows[i].IP < rows[j].IP
+	})
+
+	if common.output == outputJSON {
+		return writeJSON(a.Stdout, rows)
+	}
+	if len(rows) == 0 {
+		if len(pos) == 1 {
+			fmt.Fprintf(a.Stdout, "No ban history found for policy %q in namespace %q.\n", pos[0], ns)
+		} else if common.allNamespaces {
+			fmt.Fprintln(a.Stdout, "No ban history found.")
+		} else {
+			fmt.Fprintf(a.Stdout, "No ban history found in namespace %q.\n", ns)
+		}
+		return nil
+	}
+	return writeBanHistoryTable(a.Stdout, rows, common.allNamespaces)
+}
+
+func toBanHistoryOutput(namespace, policyName string, e v1alpha1.BanHistoryEntry) banHistoryOutput {
+	source := e.Source
+	if source == "" {
+		source = "-"
+	}
+	offenses := e.OffenseCount
+	if offenses <= 0 {
+		offenses = 1
+	}
+	bannedAt := "-"
+	if !e.BannedAt.IsZero() {
+		bannedAt = e.BannedAt.UTC().Format(time.RFC3339)
+	}
+	expiresAt := ""
+	if e.ExpiresAt != nil && !e.ExpiresAt.IsZero() {
+		expiresAt = e.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	unbannedAt := ""
+	status := "active"
+	if e.UnbannedAt != nil && !e.UnbannedAt.IsZero() {
+		unbannedAt = e.UnbannedAt.UTC().Format(time.RFC3339)
+		status = "unbanned"
+	}
+	return banHistoryOutput{
+		Namespace:    namespace,
+		Policy:       policyName,
+		IP:           e.IP,
+		Source:       source,
+		Country:      e.Country,
+		OffenseCount: offenses,
+		BannedAt:     bannedAt,
+		ExpiresAt:    expiresAt,
+		UnbannedAt:   unbannedAt,
+		Status:       status,
+		Reason:       e.Reason,
+		bannedAtTime: e.BannedAt.Time.UTC(),
+	}
+}
+
+func writeBanHistoryTable(w io.Writer, rows []banHistoryOutput, showNamespace bool) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if showNamespace {
+		fmt.Fprintln(tw, "NAMESPACE\tPOLICY\tIP\tSOURCE\tCOUNTRY\tOFFENSES\tBANNED AT\tUNBANNED / STATUS\tREASON")
+	} else {
+		fmt.Fprintln(tw, "POLICY\tIP\tSOURCE\tCOUNTRY\tOFFENSES\tBANNED AT\tUNBANNED / STATUS\tREASON")
+	}
+	for _, r := range rows {
+		country := r.Country
+		if country == "" {
+			country = "-"
+		}
+		reason := r.Reason
+		if reason == "" {
+			reason = "-"
+		}
+		unbannedOrStatus := r.UnbannedAt
+		if unbannedOrStatus == "" {
+			unbannedOrStatus = r.Status
+		}
+		if showNamespace {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				r.Namespace, r.Policy, r.IP, r.Source, country, r.OffenseCount, r.BannedAt, unbannedOrStatus, reason)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				r.Policy, r.IP, r.Source, country, r.OffenseCount, r.BannedAt, unbannedOrStatus, reason)
+		}
+	}
+	return tw.Flush()
 }
 
 func listActiveBannedIPs(

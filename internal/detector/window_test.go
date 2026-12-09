@@ -307,3 +307,61 @@ func TestSlidingWindowConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSlidingWindowExportAndHydrateAcrossRestart(t *testing.T) {
+	base := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	baseDur := 1 * time.Minute
+	inc := &v1alpha1.BanIncrementSpec{
+		Enabled:        true,
+		Multiplier:     2,
+		MaxBanDuration: metav1.Duration{Duration: 10 * time.Minute},
+		RecidiveWindow: metav1.Duration{Duration: 1 * time.Hour},
+	}
+
+	w1, err := NewSlidingWindow(3, 30*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewSlidingWindow w1 error: %v", err)
+	}
+
+	// 1st and 2nd offenses before simulated restart.
+	dur, off, esc := w1.NextBanDuration("203.0.113.42", base, baseDur, inc)
+	if dur != 1*time.Minute || off != 1 || esc {
+		t.Fatalf("offense 1: got (%s, %d, %v), want (1m, 1, false)", dur, off, esc)
+	}
+	dur, off, esc = w1.NextBanDuration("203.0.113.42", base.Add(5*time.Minute), baseDur, inc)
+	if dur != 2*time.Minute || off != 2 || !esc {
+		t.Fatalf("offense 2: got (%s, %d, %v), want (2m, 2, true)", dur, off, esc)
+	}
+
+	exported := w1.ExportOffenses(base.Add(6 * time.Minute))
+	rec, ok := exported["203.0.113.42/32"]
+	if !ok {
+		t.Fatalf("expected exported record for 203.0.113.42/32, got %+v", exported)
+	}
+	if rec.Count != 2 || !rec.LastOffense.Equal(base.Add(5*time.Minute)) {
+		t.Fatalf("unexpected exported record: %+v", rec)
+	}
+
+	// Round-trip through snapshot JSON as in ConfigMap checkpointing.
+	payload, err := MarshalOffenseSnapshot(exported, base.Add(6*time.Minute), inc.RecidiveWindow.Duration, DefaultMaxOffenseEntries)
+	if err != nil {
+		t.Fatalf("MarshalOffenseSnapshot error: %v", err)
+	}
+	restored, err := UnmarshalOffenseSnapshot(payload, base.Add(10*time.Minute), inc.RecidiveWindow.Duration)
+	if err != nil {
+		t.Fatalf("UnmarshalOffenseSnapshot error: %v", err)
+	}
+
+	// Simulated controller restart: fresh SlidingWindow hydrated from checkpoint.
+	w2, err := NewSlidingWindow(3, 30*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewSlidingWindow w2 error: %v", err)
+	}
+	w2.HydrateOffenses(restored)
+
+	// 3rd offense escalates cleanly to 4m (offenseCount=3).
+	dur, off, esc = w2.NextBanDuration("203.0.113.42", base.Add(15*time.Minute), baseDur, inc)
+	if dur != 4*time.Minute || off != 3 || !esc {
+		t.Fatalf("offense 3 after restart: got (%s, %d, %v), want (4m, 3, true)", dur, off, esc)
+	}
+}

@@ -22,15 +22,17 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/cruzanstx/fail2kube/api/v1alpha1"
+	"github.com/cruzanstx/fail2kube/internal/blocklist"
 	"github.com/cruzanstx/fail2kube/internal/enforcer"
 	"github.com/cruzanstx/fail2kube/internal/notifier"
 )
 
 var (
-	testEnv    *envtest.Environment
-	testScheme = runtime.NewScheme()
-	k8sClient  client.Client
-	suiteCtx   context.Context
+	testEnv              *envtest.Environment
+	testScheme           = runtime.NewScheme()
+	k8sClient            client.Client
+	suiteCtx             context.Context
+	testPolicyReconciler *BanPolicyReconciler
 )
 
 func TestMain(m *testing.M) {
@@ -102,14 +104,17 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
+	blocklistCache := NewBlocklistCache(blocklist.NewSyncer(blocklist.WithReader(mgr.GetClient())))
+
 	// Register BannedIPReconciler first so the .spec.policyName field index is installed
 	// before BanPolicyReconciler starts querying it.
 	if err := (&BannedIPReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Recorder:  mgr.GetEventRecorderFor("bannedip-controller"),
-		Enforcers: enforcers,
-		Notifier:  dispatcher,
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		Recorder:   mgr.GetEventRecorderFor("bannedip-controller"),
+		Enforcers:  enforcers,
+		Notifier:   dispatcher,
+		Blocklists: blocklistCache,
 	}).SetupWithManager(mgr); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to setup BannedIPReconciler: %v\n", err)
 		mgrCancel()
@@ -117,15 +122,17 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	if err := (&BanPolicyReconciler{
+	testPolicyReconciler = &BanPolicyReconciler{
 		Client:     mgr.GetClient(),
 		Scheme:     mgr.GetScheme(),
 		KubeClient: fake.NewSimpleClientset(),
 		Recorder:   mgr.GetEventRecorderFor("banpolicy-controller"),
 		Enforcers:  enforcers,
 		Notifier:   dispatcher,
+		Blocklists: blocklistCache,
 		RootCtx:    suiteCtx,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := testPolicyReconciler.SetupWithManager(mgr); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to setup BanPolicyReconciler: %v\n", err)
 		mgrCancel()
 		_ = testEnv.Stop()

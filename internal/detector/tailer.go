@@ -33,14 +33,15 @@ const (
 
 // PodTailer streams logs from pods matched by a BanPolicy and creates BannedIP CRs on threshold breaches.
 type PodTailer struct {
-	KubeClient       kubernetes.Interface
-	Client           client.Client
-	Policy           *v1alpha1.BanPolicy
-	Extractor        *Extractor
-	Window           *SlidingWindow
-	Geo              *GeoEvaluator
-	Recorder         record.EventRecorder
-	OnMaxBansReached func(ip string, activeBans int)
+	KubeClient        kubernetes.Interface
+	Client            client.Client
+	Policy            *v1alpha1.BanPolicy
+	Extractor         *Extractor
+	Window            *SlidingWindow
+	Geo               *GeoEvaluator
+	Recorder          record.EventRecorder
+	OnMaxBansReached  func(ip string, activeBans int)
+	OnOffenseRecorded func(ctx context.Context)
 
 	// Optional test overrides for reconnect backoff.
 	initialBackoff time.Duration
@@ -449,6 +450,9 @@ func (t *PodTailer) ensureBannedIPWithGeo(ctx context.Context, ip string, count 
 		if escalated {
 			t.recordEscalation(ip, banDuration, offenses)
 		}
+		if t.OnOffenseRecorded != nil {
+			t.OnOffenseRecorded(ctx)
+		}
 		return nil
 	}
 
@@ -478,6 +482,9 @@ func (t *PodTailer) ensureBannedIPWithGeo(ctx context.Context, ip string, count 
 	metrics.BansCreatedTotal.WithLabelValues(t.Policy.Namespace, t.Policy.Name, v1alpha1.BanSourceDetected).Inc()
 	if escalated {
 		t.recordEscalation(ip, banDuration, offenses)
+	}
+	if t.OnOffenseRecorded != nil {
+		t.OnOffenseRecorded(ctx)
 	}
 	return nil
 }

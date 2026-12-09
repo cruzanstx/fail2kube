@@ -104,6 +104,24 @@ var (
 		},
 		[]string{"namespace", "policy", "provider", "event", "status"},
 	)
+
+	// BlocklistCIDRs tracks the current number of active blocklist CIDRs loaded per BanPolicy.
+	BlocklistCIDRs = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "fail2kube_blocklist_cidrs",
+			Help: "Current number of active blocklist CIDRs loaded for a BanPolicy.",
+		},
+		[]string{"namespace", "policy"},
+	)
+
+	// BlocklistSyncErrorsTotal counts blocklist source sync failures per BanPolicy and source.
+	BlocklistSyncErrorsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fail2kube_blocklist_sync_errors_total",
+			Help: "Total number of blocklist source sync errors.",
+		},
+		[]string{"namespace", "policy", "source"},
+	)
 )
 
 func init() {
@@ -119,5 +137,7 @@ func init() {
 		GeoMatchesTotal,
 		RecidiveTriggersTotal,
 		NotificationsSentTotal,
+		BlocklistCIDRs,
+		BlocklistSyncErrorsTotal,
 	)
 }

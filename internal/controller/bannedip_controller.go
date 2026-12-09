@@ -37,16 +37,18 @@ const (
 // parent BanPolicy's configured Enforcer and automatically expiring TTL bans.
 type BannedIPReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
-	Recorder  record.EventRecorder
-	Enforcers map[v1alpha1.EnforcementMode]enforcer.Enforcer
-	Notifier  *notifier.Dispatcher
+	Scheme     *runtime.Scheme
+	Recorder   record.EventRecorder
+	Enforcers  map[v1alpha1.EnforcementMode]enforcer.Enforcer
+	Notifier   *notifier.Dispatcher
+	Blocklists *BlocklistCache
 }
 
 // +kubebuilder:rbac:groups=fail2kube.io,resources=bannedips,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=fail2kube.io,resources=bannedips/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=fail2kube.io,resources=bannedips/finalizers,verbs=update
 // +kubebuilder:rbac:groups=fail2kube.io,resources=banpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=fail2kube.io,resources=banpolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=gateway.envoyproxy.io,resources=securitypolicies,verbs=get;list;watch;update;patch
@@ -102,6 +104,12 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 			if removed && !policyMissing {
 				r.notifyBanEvent(&policy, &ban, notifier.EventUnban)
+				if !policyDeleting {
+					unbannedAt := time.Now().UTC()
+					if err := recordBanHistory(ctx, r.Client, policyKey, &ban, &unbannedAt); err != nil {
+						logger.Error(err, "failed to record unban in policy history", "policy", policy.Name, "ip", ban.Spec.IP)
+					}
+				}
 			}
 		}
 		return ctrl.Result{}, nil
@@ -139,6 +147,9 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				metrics.BansCreatedTotal.WithLabelValues(ban.Namespace, ban.Spec.PolicyName, v1alpha1.BanSourceManual).Inc()
 			}
 			r.notifyBanEvent(&policy, &ban, notifier.EventBan)
+			if err := recordBanHistory(ctx, r.Client, policyKey, &ban, nil); err != nil {
+				logger.Error(err, "failed to record ban in policy history", "policy", policy.Name, "ip", ban.Spec.IP)
+			}
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
@@ -232,55 +243,7 @@ func (r *BannedIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 func (r *BannedIPReconciler) syncPolicyEnforcement(ctx context.Context, policy *v1alpha1.BanPolicy, excludeName string) error {
-	if !policy.DeletionTimestamp.IsZero() {
-		return nil
-	}
-	if policy.Spec.Enforcement.Mode == v1alpha1.EnforcementDryRun {
-		// Clean up any enforcement artifacts left over if the policy switched to DryRun.
-		for _, enf := range r.Enforcers {
-			if err := enf.Cleanup(ctx, policy); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	enf, ok := r.Enforcers[policy.Spec.Enforcement.Mode]
-	if !ok {
-		return fmt.Errorf("no enforcer registered for mode %q", policy.Spec.Enforcement.Mode)
-	}
-
-	// Clean up artifacts from any non-active enforcer modes when switching modes.
-	for mode, otherEnf := range r.Enforcers {
-		if mode == policy.Spec.Enforcement.Mode {
-			continue
-		}
-		if err := otherEnf.Cleanup(ctx, policy); err != nil {
-			return err
-		}
-	}
-
-	var list v1alpha1.BannedIPList
-	if err := r.List(ctx, &list,
-		client.InNamespace(policy.Namespace),
-		client.MatchingFields{policyNameIndexKey: policy.Name},
-	); err != nil {
-		return err
-	}
-
-	now := time.Now()
-	activeIPs := make([]string, 0, len(list.Items))
-	for _, item := range list.Items {
-		if item.Name == excludeName || !item.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if item.Spec.ExpiresAt != nil && !item.Spec.ExpiresAt.Time.After(now) {
-			continue
-		}
-		activeIPs = append(activeIPs, item.Spec.IP)
-	}
-
-	return enf.Sync(ctx, policy, activeIPs)
+	return syncPolicyEnforcement(ctx, r.Client, r.Enforcers, r.Blocklists, policy, excludeName)
 }
 
 func (r *BannedIPReconciler) setCondition(ban *v1alpha1.BannedIP, ready bool, reason, message string) {

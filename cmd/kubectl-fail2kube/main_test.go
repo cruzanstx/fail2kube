@@ -403,3 +403,150 @@ func TestGlobalFlagsAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestHistoryCommand(t *testing.T) {
+	now := time.Date(2026, 12, 9, 17, 0, 0, 0, time.UTC)
+	unbanned := metav1.NewTime(now.Add(-5 * time.Minute))
+
+	p1 := makePolicy("default", "sshd", v1alpha1.EnforcementNetworkPolicy, 2, 1, metav1.ConditionTrue, nil)
+	p1.Status.RecentBans = []v1alpha1.BanHistoryEntry{
+		{
+			IP:           "203.0.113.10/32",
+			Source:       v1alpha1.BanSourceDetected,
+			Country:      "CN",
+			OffenseCount: 2,
+			BannedAt:     metav1.NewTime(now.Add(-10 * time.Minute)),
+			Reason:       "5 matching log events within 5m",
+		},
+		{
+			IP:           "198.51.100.7/32",
+			Source:       v1alpha1.BanSourceManual,
+			OffenseCount: 1,
+			BannedAt:     metav1.NewTime(now.Add(-30 * time.Minute)),
+			UnbannedAt:   &unbanned,
+			Reason:       "manual block",
+		},
+	}
+
+	p2 := makePolicy("default", "nginx", v1alpha1.EnforcementIngressPolicy, 1, 0, metav1.ConditionTrue, nil)
+	p2.Status.RecentBans = []v1alpha1.BanHistoryEntry{
+		{
+			IP:           "192.0.2.20/32",
+			Source:       v1alpha1.BanSourceDetected,
+			OffenseCount: 1,
+			BannedAt:     metav1.NewTime(now.Add(-20 * time.Minute)),
+			Reason:       "401 spike",
+		},
+	}
+
+	pProd := makePolicy("prod", "edge", v1alpha1.EnforcementAdminNetworkPolicy, 0, 1, metav1.ConditionTrue, nil)
+	pProd.Status.RecentBans = []v1alpha1.BanHistoryEntry{
+		{
+			IP:           "203.0.113.99/32",
+			Source:       v1alpha1.BanSourceRecidive,
+			Country:      "RU",
+			OffenseCount: 3,
+			BannedAt:     metav1.NewTime(now.Add(-2 * time.Minute)),
+			Reason:       "recidive escalation",
+		},
+	}
+
+	pEmpty := makePolicy("default", "empty-policy", v1alpha1.EnforcementDryRun, 0, 0, metav1.ConditionTrue, nil)
+
+	t.Run("single policy table output", func(t *testing.T) {
+		app, _, stdout, _ := newTestApp(t, now, p1, p2)
+		if err := app.Run(context.Background(), []string{"history", "sshd"}); err != nil {
+			t.Fatalf("history sshd failed: %v", err)
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"POLICY", "IP", "SOURCE", "COUNTRY", "OFFENSES", "BANNED AT", "UNBANNED / STATUS", "REASON",
+			"sshd", "203.0.113.10/32", "CN", "active", "198.51.100.7/32", unbanned.UTC().Format(time.RFC3339), "manual block",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected output to contain %q, got:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "192.0.2.20/32") {
+			t.Errorf("did not expect nginx entry in sshd history:\n%s", out)
+		}
+	})
+
+	t.Run("all policies in namespace", func(t *testing.T) {
+		app, _, stdout, _ := newTestApp(t, now, p1, p2, pProd)
+		if err := app.Run(context.Background(), []string{"history"}); err != nil {
+			t.Fatalf("history failed: %v", err)
+		}
+		out := stdout.String()
+		for _, want := range []string{"203.0.113.10/32", "198.51.100.7/32", "192.0.2.20/32"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected %q in namespace history:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "203.0.113.99/32") {
+			t.Errorf("did not expect prod entry in default namespace history:\n%s", out)
+		}
+	})
+
+	t.Run("all namespaces sorted newest-first in table", func(t *testing.T) {
+		app, _, stdout, _ := newTestApp(t, now, p1, p2, pProd)
+		if err := app.Run(context.Background(), []string{"history", "-A"}); err != nil {
+			t.Fatalf("history -A failed: %v", err)
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "NAMESPACE") {
+			t.Errorf("expected NAMESPACE header for -A, got:\n%s", out)
+		}
+		idxProd := strings.Index(out, "203.0.113.99/32")
+		idxSSH := strings.Index(out, "203.0.113.10/32")
+		idxNginx := strings.Index(out, "192.0.2.20/32")
+		if idxProd < 0 || idxSSH < 0 || idxNginx < 0 || !(idxProd < idxSSH && idxSSH < idxNginx) {
+			t.Errorf("expected newest-first order (prod -> sshd -> nginx), got:\n%s", out)
+		}
+	})
+
+	t.Run("json output across all namespaces", func(t *testing.T) {
+		app, _, stdout, _ := newTestApp(t, now, p1, pProd)
+		if err := app.Run(context.Background(), []string{"history", "-A", "-o", "json"}); err != nil {
+			t.Fatalf("history -A -o json failed: %v", err)
+		}
+		var rows []banHistoryOutput
+		if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
+			t.Fatalf("unmarshal json: %v\noutput: %s", err, stdout.String())
+		}
+		if len(rows) != 3 {
+			t.Fatalf("expected 3 history rows, got %d", len(rows))
+		}
+		if rows[0].Namespace != "prod" || rows[0].IP != "203.0.113.99/32" || rows[0].Status != "active" {
+			t.Errorf("unexpected first row: %+v", rows[0])
+		}
+		if rows[2].IP != "198.51.100.7/32" || rows[2].Status != "unbanned" || rows[2].UnbannedAt == "" {
+			t.Errorf("unexpected third row: %+v", rows[2])
+		}
+	})
+
+	t.Run("empty history table and json", func(t *testing.T) {
+		app, _, stdout, _ := newTestApp(t, now, pEmpty)
+		if err := app.Run(context.Background(), []string{"history", "empty-policy"}); err != nil {
+			t.Fatalf("history empty-policy failed: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "No ban history found") {
+			t.Errorf("expected empty message, got: %s", stdout.String())
+		}
+
+		app2, _, stdout2, _ := newTestApp(t, now, pEmpty)
+		if err := app2.Run(context.Background(), []string{"history", "-o", "json"}); err != nil {
+			t.Fatalf("history -o json failed: %v", err)
+		}
+		if strings.TrimSpace(stdout2.String()) != "[]" {
+			t.Errorf("expected empty JSON array [], got %q", stdout2.String())
+		}
+	})
+
+	t.Run("policy name with all-namespaces rejected", func(t *testing.T) {
+		app, _, _, _ := newTestApp(t, now, p1)
+		if err := app.Run(context.Background(), []string{"history", "sshd", "-A"}); err == nil {
+			t.Fatal("expected error when combining policy name with -A")
+		}
+	})
+}

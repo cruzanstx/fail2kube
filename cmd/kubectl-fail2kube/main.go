@@ -163,11 +163,13 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.runUnban(ctx, common, subArgs)
 	case "list":
 		return a.runList(ctx, common, subArgs)
+	case "history":
+		return a.runHistory(ctx, common, subArgs)
 	case "help":
 		a.printUsage(a.Stdout)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected one of: status, ban, unban, list)", subcmd)
+		return fmt.Errorf("unknown subcommand %q (expected one of: status, ban, unban, list, history)", subcmd)
 	}
 }
 
@@ -180,6 +182,7 @@ Commands:
   ban <ip-or-cidr>       Manually ban an IP address or CIDR under a BanPolicy
   unban <ip-or-cidr>     Remove active ban(s) for an IP address or CIDR from a BanPolicy
   list                   List active BannedIP objects
+  history [policy-name]  Show recent ban history from BanPolicy status.recentBans
 
 Common Flags:
   --kubeconfig string    Path to the kubeconfig file to use

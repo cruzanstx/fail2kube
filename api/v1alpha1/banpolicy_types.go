@@ -139,8 +139,95 @@ type NotificationSpec struct {
 	Timeout metav1.Duration `json:"timeout,omitempty"`
 }
 
+// BlocklistConfigMapRef references a Kubernetes ConfigMap key containing a newline-delimited CIDR list.
+type BlocklistConfigMapRef struct {
+	// Name is the name of the Kubernetes ConfigMap.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Namespace optionally overrides the BanPolicy namespace when reading the ConfigMap.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// Key is the ConfigMap data key containing the IP/CIDR list.
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+}
+
+// BlocklistSourceSpec configures a static or curated threat-feed blocklist source.
+// +kubebuilder:validation:XValidation:rule="((has(self.preset) && self.preset != ”) ? 1 : 0) + ((has(self.url) && self.url != ”) ? 1 : 0) + (has(self.configMapRef) ? 1 : 0) == 1",message="exactly one of preset, url, or configMapRef must be specified"
+type BlocklistSourceSpec struct {
+	// Name optionally identifies this blocklist source in logs and metrics.
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// Preset selects a built-in curated threat-feed URL.
+	// +kubebuilder:validation:Enum="";spamhaus-drop;spamhaus-dropv6;tor-exit;firehol-l1
+	// +optional
+	Preset string `json:"preset,omitempty"`
+
+	// URL is an HTTP(S) endpoint returning a newline-delimited IP/CIDR list.
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// ConfigMapRef reads a newline-delimited IP/CIDR list from a Kubernetes ConfigMap.
+	// +optional
+	ConfigMapRef *BlocklistConfigMapRef `json:"configMapRef,omitempty"`
+
+	// RefreshInterval controls how often this blocklist source is re-synced (default "6h").
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Format=duration
+	// +kubebuilder:default="6h"
+	// +optional
+	RefreshInterval metav1.Duration `json:"refreshInterval,omitempty"`
+
+	// MaxCIDRs caps the maximum number of CIDRs accepted from this source (default 2000).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=2000
+	// +optional
+	MaxCIDRs int32 `json:"maxCIDRs,omitempty"`
+
+	// Headers optionally adds custom HTTP headers when fetching a remote URL.
+	// +optional
+	Headers map[string]string `json:"headers,omitempty"`
+
+	// Timeout optionally overrides the per-source fetch timeout (default "15s").
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Format=duration
+	// +optional
+	Timeout metav1.Duration `json:"timeout,omitempty"`
+}
+
+// StateCheckpointSpec configures optional ConfigMap persistence for restart-resilient offense history.
+type StateCheckpointSpec struct {
+	// Enabled persists repeat-offense history to a ConfigMap so bantime.increment survives controller restarts.
+	Enabled bool `json:"enabled"`
+
+	// ConfigMapName optionally overrides the checkpoint ConfigMap name (defaults to "fail2kube-state-<policy>").
+	// +optional
+	ConfigMapName string `json:"configMapName,omitempty"`
+
+	// MaxEntries caps the number of offense records persisted in the ConfigMap (default 5000).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=5000
+	// +optional
+	MaxEntries int32 `json:"maxEntries,omitempty"`
+}
+
+// BanHistoryEntry records a single ban lifecycle event in BanPolicy.status.recentBans.
+type BanHistoryEntry struct {
+	IP           string       `json:"ip"`
+	Source       string       `json:"source,omitempty"`
+	Country      string       `json:"country,omitempty"`
+	OffenseCount int32        `json:"offenseCount,omitempty"`
+	BannedAt     metav1.Time  `json:"bannedAt"`
+	ExpiresAt    *metav1.Time `json:"expiresAt,omitempty"`
+	UnbannedAt   *metav1.Time `json:"unbannedAt,omitempty"`
+	Reason       string       `json:"reason,omitempty"`
+}
+
 // DetectionSpec configures how pod logs are parsed to detect offending client IPs.
-// +kubebuilder:validation:XValidation:rule="(has(self.pattern) && size(self.pattern) > 0) || (has(self.patterns) && size(self.patterns) > 0) || (has(self.preset) && size(self.preset) > 0) || (has(self.recidive) && self.recidive.enabled)",message="at least one of detection.pattern, detection.patterns, detection.preset, or detection.recidive.enabled must be set"
 type DetectionSpec struct {
 	// ContainerName optionally restricts log tailing to a single container.
 	// +optional
@@ -281,13 +368,16 @@ type ObjectRef struct {
 }
 
 // BanPolicySpec defines a Fail2Ban jail in Kubernetes.
+// +kubebuilder:validation:XValidation:rule="(has(self.detection) && ((has(self.detection.pattern) && size(self.detection.pattern) > 0) || (has(self.detection.patterns) && size(self.detection.patterns) > 0) || (has(self.detection.preset) && size(self.detection.preset) > 0) || (has(self.detection.recidive) && self.detection.recidive.enabled))) || (has(self.blocklists) && size(self.blocklists) > 0)",message="at least one of detection.pattern, detection.patterns, detection.preset, detection.recidive.enabled, or blocklists must be set"
 // +kubebuilder:validation:XValidation:rule="duration(self.threshold.banDuration) >= duration(self.threshold.findTime)",message="banDuration must be greater than or equal to findTime"
 // +kubebuilder:validation:XValidation:rule="self.enforcement.mode in ['DryRun', 'NetworkPolicy', 'AdminNetworkPolicy'] || has(self.enforcement.targetRef)",message="enforcement.targetRef is required for L7 enforcement modes"
 type BanPolicySpec struct {
 	// Selector matches the pods whose logs will be watched.
 	Selector metav1.LabelSelector `json:"selector"`
 
-	Detection   DetectionSpec   `json:"detection"`
+	// Detection configures reactive log or recidive detection. Optional when Blocklists is set.
+	// +optional
+	Detection   DetectionSpec   `json:"detection,omitempty"`
 	Threshold   ThresholdSpec   `json:"threshold"`
 	Enforcement EnforcementSpec `json:"enforcement"`
 
@@ -304,6 +394,28 @@ type BanPolicySpec struct {
 	// Notifications optionally configures webhook and alerting targets for ban lifecycle events.
 	// +optional
 	Notifications []NotificationSpec `json:"notifications,omitempty"`
+
+	// Blocklists optionally configures curated threat feeds or ConfigMap CIDR lists to enforce alongside reactive bans.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Blocklists []BlocklistSourceSpec `json:"blocklists,omitempty"`
+
+	// BlocklistMaxCIDRs caps the total merged CIDRs across all configured Blocklists (default 5000).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=5000
+	// +optional
+	BlocklistMaxCIDRs int32 `json:"blocklistMaxCIDRs,omitempty"`
+
+	// StateCheckpoint optionally persists repeat-offense history to a ConfigMap across controller restarts.
+	// +optional
+	StateCheckpoint *StateCheckpointSpec `json:"stateCheckpoint,omitempty"`
+
+	// MaxBanHistory caps the number of recent ban lifecycle entries retained in status.recentBans (default 20).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +kubebuilder:default=20
+	// +optional
+	MaxBanHistory int32 `json:"maxBanHistory,omitempty"`
 }
 
 // BanPolicyStatus reports the observed runtime state of a BanPolicy jail.
@@ -311,6 +423,9 @@ type BanPolicyStatus struct {
 	ObservedGeneration  int64              `json:"observedGeneration,omitempty"`
 	ActiveBans          int32              `json:"activeBans,omitempty"`
 	WatchedPods         int32              `json:"watchedPods,omitempty"`
+	BlocklistCIDRs      int32              `json:"blocklistCIDRs,omitempty"`
+	BlocklistSyncedAt   *metav1.Time       `json:"blocklistSyncedAt,omitempty"`
+	RecentBans          []BanHistoryEntry  `json:"recentBans,omitempty"`
 	ConflictingPolicies []string           `json:"conflictingPolicies,omitempty"`
 	Conditions          []metav1.Condition `json:"conditions,omitempty"`
 }

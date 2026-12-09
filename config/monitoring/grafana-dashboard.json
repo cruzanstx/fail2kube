@@ -382,6 +382,52 @@
       ],
       "title": "Outbound Notifications",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 13,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy) (fail2kube_blocklist_cidrs{namespace=~\"$namespace\", policy=~\"$policy\"})",
+          "legendFormat": "{{namespace}}/{{policy}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Blocklist CIDRs by Policy",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 14,
+      "targets": [
+        {
+          "expr": "sum by (namespace, policy, source) (rate(fail2kube_blocklist_sync_errors_total{namespace=~\"$namespace\", policy=~\"$policy\"}[5m]))",
+          "legendFormat": "{{namespace}}/{{policy}} ({{source}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Blocklist Sync Errors",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

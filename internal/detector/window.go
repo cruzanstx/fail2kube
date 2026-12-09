@@ -293,10 +293,7 @@ func (w *SlidingWindow) NextBanDuration(
 		return baseDuration, 1, false
 	}
 
-	key := ip
-	if addr, err := netip.ParseAddr(ip); err == nil {
-		key = addr.Unmap().String()
-	}
+	key := normalizeOffenseKey(ip)
 
 	recidiveWindow := inc.RecidiveWindow.Duration
 	if recidiveWindow <= 0 {
@@ -381,4 +378,103 @@ func (w *SlidingWindow) pruneOffensesLocked(cutoff time.Time) {
 			w.offenses[ip] = kept
 		}
 	}
+}
+
+func normalizeOffenseKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().String()
+	}
+	if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+		addr := prefix.Addr().Unmap()
+		bits := prefix.Bits()
+		if prefix.Addr().Is4In6() && bits >= 96 {
+			bits -= 96
+		}
+		if (addr.Is4() && bits == 32) || (addr.Is6() && bits == 128) {
+			return addr.String()
+		}
+		return netip.PrefixFrom(addr, bits).Masked().String()
+	}
+	return trimmed
+}
+
+// HydrateOffenses pre-populates repeat-offense history so repeat offenders preserve their
+// offenseCount and bantime.increment escalation across controller restarts.
+func (w *SlidingWindow) HydrateOffenses(records map[string]OffenseRecord) {
+	if len(records) == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.offenses == nil {
+		w.offenses = make(map[string][]time.Time)
+	}
+	for k, rec := range records {
+		rawIP := strings.TrimSpace(rec.IP)
+		if rawIP == "" {
+			rawIP = strings.TrimSpace(k)
+		}
+		if rawIP == "" || rec.Count <= 0 {
+			continue
+		}
+		key := normalizeOffenseKey(rawIP)
+		last := rec.LastOffense.UTC()
+		if last.IsZero() {
+			last = time.Now().UTC()
+		}
+		existing := w.offenses[key]
+		targetCount := int(rec.Count)
+		if len(existing) >= targetCount {
+			continue
+		}
+		hydrated := make([]time.Time, targetCount)
+		for i := range hydrated {
+			hydrated[i] = last
+		}
+		// Preserve any newer in-memory timestamps if they already existed.
+		if len(existing) > 0 {
+			copy(hydrated[targetCount-len(existing):], existing)
+		}
+		w.offenses[key] = hydrated
+	}
+}
+
+// ExportOffenses snapshots the current repeat-offense history into canonical OffenseRecords
+// suitable for ConfigMap checkpoint persistence.
+func (w *SlidingWindow) ExportOffenses(now time.Time) map[string]OffenseRecord {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	out := make(map[string]OffenseRecord, len(w.offenses))
+	for ip, timestamps := range w.offenses {
+		if len(timestamps) == 0 {
+			continue
+		}
+		cidr, err := normalizeOffenseCIDR(ip)
+		if err != nil {
+			continue
+		}
+		latest := timestamps[0]
+		for _, ts := range timestamps[1:] {
+			if ts.After(latest) {
+				latest = ts
+			}
+		}
+		if latest.IsZero() && !now.IsZero() {
+			latest = now
+		}
+		rec := OffenseRecord{
+			IP:          cidr,
+			Count:       int32(len(timestamps)),
+			LastOffense: latest.UTC(),
+		}
+		if cur, exists := out[cidr]; exists {
+			out[cidr] = mergeOffenseRecord(cur, rec)
+		} else {
+			out[cidr] = rec
+		}
+	}
+	return out
 }
