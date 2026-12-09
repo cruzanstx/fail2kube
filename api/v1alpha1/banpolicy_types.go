@@ -155,7 +155,7 @@ type BlocklistConfigMapRef struct {
 }
 
 // BlocklistSourceSpec configures a static or curated threat-feed blocklist source.
-// +kubebuilder:validation:XValidation:rule="((has(self.preset) && self.preset != ”) ? 1 : 0) + ((has(self.url) && self.url != ”) ? 1 : 0) + (has(self.configMapRef) ? 1 : 0) == 1",message="exactly one of preset, url, or configMapRef must be specified"
+// +kubebuilder:validation:XValidation:rule="((has(self.preset) && size(self.preset) > 0) ? 1 : 0) + ((has(self.url) && size(self.url) > 0) ? 1 : 0) + (has(self.configMapRef) ? 1 : 0) == 1",message="exactly one of preset, url, or configMapRef must be specified"
 type BlocklistSourceSpec struct {
 	// Name optionally identifies this blocklist source in logs and metrics.
 	// +optional
