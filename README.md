@@ -186,8 +186,8 @@ helm upgrade --install fail2kube oci://ghcr.io/cruzanstx/charts/fail2kube \
 Apply the generated all-in-one bundle (CRDs, RBAC, and controller Deployment) from a GitHub Release or [`dist/install.yaml`](dist/install.yaml):
 
 ```bash
-# From the latest release tag (e.g. v0.2.0)
-kubectl apply -f https://github.com/cruzanstx/fail2kube/releases/download/v0.2.0/install.yaml
+# From the latest release tag (e.g. v0.3.0)
+kubectl apply -f https://github.com/cruzanstx/fail2kube/releases/download/v0.3.0/install.yaml
 
 # Or from a local checkout
 kubectl apply -f dist/install.yaml

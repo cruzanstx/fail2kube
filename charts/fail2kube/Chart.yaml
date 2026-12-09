@@ -2,8 +2,8 @@ apiVersion: v2
 name: fail2kube
 description: Fail2ban-inspired Kubernetes operator for automatic IP banning from pod logs
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/cruzanstx/fail2kube
 icon: https://raw.githubusercontent.com/cruzanstx/fail2kube/main/docs/assets/logo.png
 sources:

@@ -1,5 +1,5 @@
 IMG ?= fail2kube:dev
-INSTALLER_IMG ?= $(if $(filter command line environment,$(origin IMG)),$(IMG),ghcr.io/cruzanstx/fail2kube:v0.2.0)
+INSTALLER_IMG ?= $(if $(filter command line environment,$(origin IMG)),$(IMG),ghcr.io/cruzanstx/fail2kube:v0.3.0)
 KIND_CLUSTER ?= fail2kube-dev
 CONTROLLER_GEN ?= $(shell command -v controller-gen 2>/dev/null || echo $(HOME)/go/bin/controller-gen)
 ENVTEST ?= $(shell command -v setup-envtest 2>/dev/null || echo $(HOME)/go/bin/setup-envtest)
